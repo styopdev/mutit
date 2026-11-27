@@ -29,7 +29,7 @@ function objectValue(value: unknown, label: string): Record<string, unknown> {
 function parseConnection(value: unknown): ConnectionConfig {
   const input = objectValue(value, "Connection");
   if (!isProvider(input.provider)) {
-    throw new RequestError("Choose PostgreSQL, MySQL, or MongoDB.");
+    throw new RequestError("Choose PostgreSQL, MySQL, MongoDB, or Redis.");
   }
   if (typeof input.uri !== "string" || !input.uri.trim()) {
     throw new RequestError("Enter a database connection URI.");
@@ -38,11 +38,23 @@ function parseConnection(value: unknown): ConnectionConfig {
   if (input.database !== undefined && typeof input.database !== "string") {
     throw new RequestError("Database name must be a string.");
   }
+  if (input.keyPrefix !== undefined && typeof input.keyPrefix !== "string") {
+    throw new RequestError("Redis key prefix must be a string.");
+  }
+  if (typeof input.keyPrefix === "string" && input.keyPrefix.length > 256) {
+    throw new RequestError("The Redis key prefix is too long.");
+  }
+  if (input.provider === "redis" && !input.keyPrefix?.trim()) {
+    throw new RequestError("Enter a Redis hash key prefix.");
+  }
   return {
     provider: input.provider,
     uri: input.uri.trim(),
     ...(typeof input.database === "string" && input.database.trim()
       ? { database: input.database.trim() }
+      : {}),
+    ...(typeof input.keyPrefix === "string" && input.keyPrefix.trim()
+      ? { keyPrefix: input.keyPrefix.trim() }
       : {}),
   };
 }
@@ -50,7 +62,7 @@ function parseConnection(value: unknown): ConnectionConfig {
 function parseTable(value: unknown): TableRef {
   const input = objectValue(value, "Table");
   if (typeof input.name !== "string" || !input.name.trim()) {
-    throw new RequestError("Choose a table or collection.");
+    throw new RequestError("Choose a table, collection, or Redis hash key prefix.");
   }
   if (input.schema !== undefined && typeof input.schema !== "string") {
     throw new RequestError("Table schema must be a string.");
@@ -261,12 +273,19 @@ app.post(
     validatingInsertJobs++;
     generation.status = "running";
     try {
-      const currentAnalysis = await analyzeTable(connection, table);
-      if (
-        !sameColumns(generation.analysis.columns, currentAnalysis.columns) ||
-        !sameIndexes(generation.analysis.indexes, currentAnalysis.indexes)
-      ) {
-        throw new RequestError("The table schema changed after preview. Analyze the table and generate again.", 409);
+      if (connection.provider === "redis") {
+        const availableTables = await listTables(connection);
+        if (!availableTables.some((available) => sameTable(available, table))) {
+          throw new RequestError("The Redis key prefix changed after preview. Analyze it and generate again.", 409);
+        }
+      } else {
+        const currentAnalysis = await analyzeTable(connection, table);
+        if (
+          !sameColumns(generation.analysis.columns, currentAnalysis.columns) ||
+          !sameIndexes(generation.analysis.indexes, currentAnalysis.indexes)
+        ) {
+          throw new RequestError("The table schema changed after preview. Analyze the table and generate again.", 409);
+        }
       }
     } catch (error) {
       validatingInsertJobs--;

@@ -36,6 +36,10 @@ const providerDetails: Record<Provider, { label: string; placeholder: string }> 
     label: "MongoDB",
     placeholder: "mongodb://user:password@localhost:27017",
   },
+  redis: {
+    label: "Redis",
+    placeholder: "redis://default:password@localhost:6379/0",
+  },
 };
 
 async function post<T>(path: string, payload: unknown): Promise<T> {
@@ -127,6 +131,7 @@ export default function App() {
   const [provider, setProvider] = useState<Provider>("postgres");
   const [uri, setUri] = useState("");
   const [database, setDatabase] = useState("");
+  const [keyPrefix, setKeyPrefix] = useState("");
   const [tables, setTables] = useState<TableRef[]>([]);
   const [selectedIndex, setSelectedIndex] = useState("");
   const [analysis, setAnalysis] = useState<TableAnalysis | null>(null);
@@ -147,8 +152,9 @@ export default function App() {
       provider,
       uri,
       ...(database.trim() ? { database: database.trim() } : {}),
+      ...(provider === "redis" && keyPrefix.trim() ? { keyPrefix: keyPrefix.trim() } : {}),
     }),
-    [provider, uri, database],
+    [provider, uri, database, keyPrefix],
   );
   const previewColumns = analysis?.columns.filter((column) => !column.generated).slice(0, 5) ?? [];
   const previewRows = generated?.rows.slice(0, 10) ?? [];
@@ -303,7 +309,7 @@ export default function App() {
         <section className="hero">
           <div className="eyebrow"><span className="eyebrow-line" /> YOUR DATABASE, WITH A LITTLE MAKE-BELIEVE</div>
           <h1>Good data for the<br /><em>what ifs.</em></h1>
-          <p>Give mutit a table and a prompt. Get believable, schema-aware mock data back — ready when you are.</p>
+          <p>Give mutit a table or Redis hash prefix and a prompt. Get believable, schema-aware mock data back — ready when you are.</p>
         </section>
 
         <div className="workspace">
@@ -366,7 +372,35 @@ export default function App() {
                 />
               </>
             )}
-            <button type="button" className="button button-dark connect-button" onClick={connect} disabled={busy !== null || !uri.trim()}>
+            {provider === "redis" && (
+              <>
+                <label className="field-label optional-label" htmlFor="redis-prefix">Hash key prefix</label>
+                <input
+                  id="redis-prefix"
+                  className="text-input"
+                  type="text"
+                  autoComplete="off"
+                  placeholder="users:"
+                  value={keyPrefix}
+                  disabled={busy !== null}
+                  onChange={(event) => {
+                    setKeyPrefix(event.target.value);
+                    setTables([]);
+                    setSelectedIndex("");
+                    clearResults();
+                  }}
+                />
+                <p className="prefix-hint">
+                  mutit scans for existing hashes starting with this prefix. New rows become hashes named with this prefix and a UUID.
+                </p>
+              </>
+            )}
+            <button
+              type="button"
+              className="button button-dark connect-button"
+              onClick={connect}
+              disabled={busy !== null || !uri.trim() || (provider === "redis" && !keyPrefix.trim())}
+            >
               {busy === "connect" ? <span className="spinner" /> : <Icon name="database" size={16} />}
               {busy === "connect" ? "Connecting..." : tables.length ? "Reconnect" : "Connect database"}
               {busy !== "connect" && <Icon name="arrow" size={15} />}
@@ -374,7 +408,9 @@ export default function App() {
 
             {tables.length > 0 && (
               <div className="table-picker">
-                <label className="field-label" htmlFor="table-select">Choose a table</label>
+                <label className="field-label" htmlFor="table-select">
+                  {provider === "redis" ? "Hash key prefix" : "Choose a table"}
+                </label>
                 <select
                   id="table-select"
                   className="text-input"
@@ -391,7 +427,7 @@ export default function App() {
                 </select>
                 <button type="button" className="button button-outline analyze-button" onClick={analyze} disabled={busy !== null || !selectedTable}>
                   {busy === "analyze" ? <span className="spinner spinner-dark" /> : <Icon name="layers" size={16} />}
-                  {busy === "analyze" ? "Analyzing..." : "Analyze table"}
+                  {busy === "analyze" ? "Analyzing..." : provider === "redis" ? "Analyze hashes" : "Analyze table"}
                 </button>
               </div>
             )}
@@ -423,7 +459,7 @@ export default function App() {
             ) : (
               <div className="empty-analysis">
                 <Icon name="database" size={20} />
-                <span>Connect and analyze a table to get started.</span>
+                <span>Connect and analyze a table, collection, or Redis hash prefix to get started.</span>
               </div>
             )}
 
@@ -647,7 +683,7 @@ export default function App() {
 
         <footer className="page-footer">
           <span>mutit <span className="footer-dot">●</span> mock data without the guesswork</span>
-          <span>PostgreSQL <i>·</i> MySQL <i>·</i> MongoDB</span>
+          <span>PostgreSQL <i>·</i> MySQL <i>·</i> MongoDB <i>·</i> Redis</span>
         </footer>
       </main>
     </div>

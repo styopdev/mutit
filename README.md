@@ -1,10 +1,10 @@
 # mutit
 
-Prompt-driven mock data generation for PostgreSQL, MySQL, and MongoDB.
+Prompt-driven mock data generation for PostgreSQL, MySQL, MongoDB, and Redis.
 
 <img width="374" alt="image" src="https://github.com/user-attachments/assets/236dbe82-25da-4440-a17e-5fc802195af4" />
 
-Connect to a database, select a table or collection, and describe the data you need. mutit inspects the schema and a small sample of existing records, generates mock rows, and lets you preview them before explicitly inserting them.
+Connect to a database, select a table, collection, or Redis hash-key prefix, and describe the data you need. mutit inspects the schema and a small sample of existing records, generates mock rows, and lets you preview them before explicitly inserting them.
 
 Table analysis reports index names, indexed columns, and unique/primary status for PostgreSQL, MySQL, and MongoDB. Requests of 100,000 rows or more show an index-maintenance warning when indexes are present. Indexes are never disabled or modified; unique indexes can still reject generated duplicates.
 
@@ -19,7 +19,7 @@ npm install
 npm run dev
 ```
 
-Open the Vite URL shown in the terminal (by default `http://127.0.0.1:5173`). Paste a database connection URI, connect, select a table, analyze it, and enter a prompt. For example:
+Open the Vite URL shown in the terminal (by default `http://127.0.0.1:5173`). Paste a database connection URI, connect, select a table or collection (or enter a Redis hash-key prefix), analyze it, and enter a prompt. For example:
 
 > Generate 1,000 realistic users with English names and unique email addresses.
 
@@ -31,13 +31,15 @@ Free usage depends on Hugging Face and its selected inference provider's current
 
 ## Large inserts
 
-The UI and API accept up to 1,000,000 rows. After confirmation, mutit generates and sends rows in 5,000-row batches, keeping the full dataset out of the browser and reporting insert progress. PostgreSQL and MySQL batches are committed individually; if a later batch fails, earlier batches remain inserted. The current implementation opens and closes a database connection for each batch, so network latency can add noticeable overhead.
+The UI and API accept up to 1,000,000 rows. After confirmation, mutit generates and sends rows in 5,000-row batches, keeping the full dataset out of the browser and reporting insert progress. PostgreSQL and MySQL batches are committed individually, and Redis batches use `MULTI/EXEC`; if a later batch fails, earlier batches remain inserted. The current implementation opens and closes a database connection for each batch, so network latency can add noticeable overhead.
 
 This is a supported batch size in the application, not a guarantee that every million-row job will succeed. Actual performance and success depend on the database, row size, indexes, constraints, available resources, and server limits:
 
 - PostgreSQL supports multi-row `INSERT`, and mutit caps query parameters at 50,000 (below PostgreSQL's documented 65,535 limit). PostgreSQL recommends `COPY` for faster large data loads; mutit does not use `COPY` yet.
 - MySQL supports multi-value `INSERT`, but each generated statement must fit the server and client `max_allowed_packet` limits. MySQL 8.4 documents a 64 MB default for the server; a fixed 5,000-row batch can exceed the limit when values are large.
 - MongoDB's Node.js driver batches `insertMany()` writes; the app sends 5,000 documents per call, below MongoDB's documented 100,000-document write-batch limit. Ordered inserts can partially succeed before an error, and the displayed count may not include documents inserted in the failing batch.
+- Redis stores each generated row as a hash under the configured prefix plus a UUID. Values are stored as strings (objects and arrays as JSON); Redis has no relational indexes to maintain. Each analysis scans at most 100 `SCAN` pages to find up to 20 existing hashes, so use a narrow prefix with existing hashes. Redis Cluster is not supported yet.
+- Redis `MULTI/EXEC` executes each 5,000-row batch as a transaction, but a failed command or lost connection can leave the outcome of that batch uncertain; verify Redis before retrying.
 
 Benchmark with the target database and table before relying on million-row jobs. The project has not yet been tested with a live million-row database insert.
 
@@ -45,13 +47,13 @@ Benchmark with the target database and table before relying on million-row jobs.
 
 - Database credentials are held only in the browser's in-memory form state and sent to the local API for each request; mutit does not save them.
 - The Hugging Face token is held in browser memory, sent to the local API, and forwarded to Hugging Face as an authorization header for generation; mutit does not save it. The prompt, schema (including index metadata), and selected sample rows are also sent to Hugging Face and its inference provider; do not use this with sensitive production data.
-- Connections are read for table discovery and analysis. Inserts happen only after preview and a separate confirmation.
+- Connections are read for table/key-prefix discovery and analysis. Inserts happen only after preview and a separate confirmation.
 - The API binds to `127.0.0.1` by default. Keep it local and use database credentials with only the permissions you need.
 - Preview plans and insert-job state are kept in server memory for up to one hour. Restarting the server loses pending previews and job progress; it does not undo batches already inserted.
-- PostgreSQL and MySQL schemas come from database metadata. MongoDB fields and types are inferred from up to 20 existing documents, so an empty collection cannot yet be analyzed.
+- PostgreSQL and MySQL schemas come from database metadata. MongoDB fields and types are inferred from up to 20 existing documents, and Redis hash fields from up to 20 existing hashes, so empty collections or prefixes cannot yet be analyzed.
 - This is an early MVP: a hosted model generates up to 20 seed rows and schema-aware rules expand them. Review generated data before inserting, especially for tables with unique or custom constraints.
 
-References: [PostgreSQL bulk-load guidance](https://www.postgresql.org/docs/current/populate.html), [PostgreSQL limits](https://www.postgresql.org/docs/current/limits.html), [MySQL insert optimization](https://docs.oracle.com/cd/E17952_01/mysql-8.4-en/insert-optimization.html), [MySQL packet limits](https://docs.oracle.com/cd/E17952_01/mysql-8.4-en/packet-too-large.html), [MongoDB `insertMany()`](https://www.mongodb.com/docs/manual/reference/method/db.collection.insertmany/).
+References: [PostgreSQL bulk-load guidance](https://www.postgresql.org/docs/current/populate.html), [PostgreSQL limits](https://www.postgresql.org/docs/current/limits.html), [MySQL insert optimization](https://docs.oracle.com/cd/E17952_01/mysql-8.4-en/insert-optimization.html), [MySQL packet limits](https://docs.oracle.com/cd/E17952_01/mysql-8.4-en/packet-too-large.html), [MongoDB `insertMany()`](https://www.mongodb.com/docs/manual/reference/method/db.collection.insertmany/), [Redis `SCAN`](https://redis.io/docs/latest/commands/scan/), [Redis hashes](https://redis.io/docs/latest/develop/data-types/hashes/).
 
 ## Build and run
 

@@ -1,6 +1,8 @@
 import { MongoClient, type Db, type Document } from "mongodb";
 import mysql, { type RowDataPacket } from "mysql2/promise";
 import { Client } from "pg";
+import { createClient } from "redis";
+import { randomUUID } from "node:crypto";
 import type {
   ColumnInfo,
   ConnectionConfig,
@@ -29,11 +31,19 @@ function parseMongoDatabase(connection: ConnectionConfig): string {
   return decodeURIComponent(database);
 }
 
+function redisKeyPrefix(connection: ConnectionConfig): string {
+  const prefix = connection.keyPrefix?.trim();
+  if (!prefix) throw new Error("Enter a Redis hash key prefix.");
+  if (prefix.length > 256) throw new Error("The Redis key prefix is too long.");
+  return prefix;
+}
+
 function validateConnection(connection: ConnectionConfig): void {
   if (!connection.uri.trim()) throw new Error("Enter a database connection URI.");
-  if (!["postgres", "mysql", "mongodb"].includes(connection.provider)) {
-    throw new Error("Choose PostgreSQL, MySQL, or MongoDB.");
+  if (!["postgres", "mysql", "mongodb", "redis"].includes(connection.provider)) {
+    throw new Error("Choose PostgreSQL, MySQL, MongoDB, or Redis.");
   }
+  if (connection.provider === "redis") redisKeyPrefix(connection);
 }
 
 async function openPostgres(connection: ConnectionConfig): Promise<Client> {
@@ -59,6 +69,21 @@ async function openMongo(connection: ConnectionConfig): Promise<{ client: MongoC
     return { client, db: client.db(database) };
   } catch (error) {
     await client.close();
+    throw error;
+  }
+}
+
+async function openRedis(connection: ConnectionConfig) {
+  const client = createClient({
+    url: connection.uri,
+    socket: { connectTimeout: 10_000 },
+  });
+  client.on("error", (error) => console.error("Redis client error:", error.message));
+  try {
+    await client.connect();
+    return client;
+  } catch (error) {
+    client.destroy();
     throw error;
   }
 }
@@ -98,6 +123,15 @@ export async function listTables(connection: ConnectionConfig): Promise<TableRef
       return rows.map((row) => ({ name: row.TABLE_NAME, schema: row.TABLE_SCHEMA }));
     } finally {
       await db.end();
+    }
+  }
+
+  if (connection.provider === "redis") {
+    const client = await openRedis(connection);
+    try {
+      return [{ name: redisKeyPrefix(connection) }];
+    } finally {
+      await client.close();
     }
   }
 
@@ -332,6 +366,78 @@ async function analyzeMongo(
   }
 }
 
+function escapeRedisGlob(value: string): string {
+  return [...value].map((character) => (
+    "*?[]\\".includes(character) ? `\\${character}` : character
+  )).join("");
+}
+
+function inferRedisType(values: string[]): string {
+  if (values.every((value) => /^[-+]?\d+$/.test(value))) return "integer";
+  if (values.every((value) => value !== "" && Number.isFinite(Number(value)))) return "number";
+  if (values.every((value) => /^(true|false)$/i.test(value))) return "boolean";
+  if (
+    values.every((value) =>
+      /^\d{4}-\d{2}-\d{2}(?:T.*)?$/.test(value) && Number.isFinite(Date.parse(value)),
+    )
+  ) {
+    return "date";
+  }
+  return "string";
+}
+
+async function analyzeRedis(
+  connection: ConnectionConfig,
+  table: TableRef,
+): Promise<TableAnalysis> {
+  const prefix = redisKeyPrefix(connection);
+  if (table.name !== prefix) throw new Error("The selected Redis key prefix has changed.");
+
+  const client = await openRedis(connection);
+  try {
+    const samples: Record<string, string>[] = [];
+    const seenKeys = new Set<string>();
+    let pagesScanned = 0;
+    for await (const keys of client.scanIterator({
+      MATCH: `${escapeRedisGlob(prefix)}*`,
+      COUNT: 100,
+    })) {
+      pagesScanned++;
+      for (const key of keys) {
+        if (seenKeys.has(key)) continue;
+        seenKeys.add(key);
+        if (await client.type(key) !== "hash") continue;
+        const row = await client.hGetAll(key);
+        if (Object.keys(row).length) samples.push(row);
+        if (samples.length >= sampleLimit) break;
+      }
+      if (samples.length >= sampleLimit || pagesScanned >= 100) break;
+    }
+    if (!samples.length) {
+      throw new Error(
+        `No Redis hashes found for prefix "${prefix}" in the first ${pagesScanned} SCAN pages.`,
+      );
+    }
+
+    const fieldNames = [...new Set(samples.flatMap((sample) => Object.keys(sample)))].sort();
+    const columns: ColumnInfo[] = fieldNames.map((name) => {
+      const values = samples.flatMap((sample) => (
+        typeof sample[name] === "string" ? [sample[name]] : []
+      ));
+      return {
+        name,
+        dataType: inferRedisType(values),
+        nullable: values.length < samples.length,
+        generated: false,
+        primary: false,
+      };
+    });
+    return { table, columns, indexes: [], samples };
+  } finally {
+    await client.close();
+  }
+}
+
 export async function analyzeTable(
   connection: ConnectionConfig,
   table: TableRef,
@@ -344,6 +450,7 @@ export async function analyzeTable(
 
   if (connection.provider === "postgres") return analyzePostgres(connection, table);
   if (connection.provider === "mysql") return analyzeMysql(connection, table);
+  if (connection.provider === "redis") return analyzeRedis(connection, table);
   return analyzeMongo(connection, table);
 }
 
@@ -461,6 +568,38 @@ async function insertMongo(
   }
 }
 
+function serializeRedisValue(value: unknown): string {
+  if (value === null) return "null";
+  if (typeof value === "string") return value;
+  if (typeof value === "number" || typeof value === "boolean") return String(value);
+  const serialized = JSON.stringify(value);
+  if (serialized === undefined) throw new Error("A generated value cannot be serialized for Redis.");
+  return serialized;
+}
+
+async function insertRedis(
+  connection: ConnectionConfig,
+  table: TableRef,
+  rows: Record<string, unknown>[],
+): Promise<void> {
+  const prefix = redisKeyPrefix(connection);
+  if (table.name !== prefix) throw new Error("The selected Redis key prefix has changed.");
+
+  const client = await openRedis(connection);
+  try {
+    const transaction = client.multi();
+    for (const row of rows) {
+      const values = Object.fromEntries(
+        Object.entries(row).map(([field, value]) => [field, serializeRedisValue(value)]),
+      );
+      transaction.hSet(`${prefix}${randomUUID()}`, values);
+    }
+    await transaction.exec();
+  } finally {
+    await client.close();
+  }
+}
+
 export async function insertRowsBatch(
   connection: ConnectionConfig,
   table: TableRef,
@@ -475,6 +614,8 @@ export async function insertRowsBatch(
     await insertPostgres(connection, table, columns, normalized);
   } else if (connection.provider === "mysql") {
     await insertMysql(connection, table, columns, normalized);
+  } else if (connection.provider === "redis") {
+    await insertRedis(connection, table, normalized);
   } else {
     await insertMongo(connection, table, normalized);
   }
@@ -482,5 +623,5 @@ export async function insertRowsBatch(
 }
 
 export function isProvider(value: unknown): value is Provider {
-  return value === "postgres" || value === "mysql" || value === "mongodb";
+  return value === "postgres" || value === "mysql" || value === "mongodb" || value === "redis";
 }

@@ -1,9 +1,10 @@
-export type Provider = "postgres" | "mysql" | "mongodb";
+export type Provider = "postgres" | "mysql" | "mongodb" | "redis";
 
 export interface ConnectionConfig {
   provider: Provider;
   uri: string;
   database?: string;
+  keyPrefix?: string;
 }
 
 export interface TableRef {
