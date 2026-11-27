@@ -7,9 +7,18 @@ import type {
 } from "../shared.ts";
 
 interface GeneratedResult {
+  generationId: string;
+  count: number;
   rows: Record<string, unknown>[];
   retrievedCount: number;
-  generator: "local" | "ai";
+  generator: "huggingface";
+}
+
+interface InsertProgress {
+  status: "running" | "completed" | "failed" | "unknown";
+  inserted: number;
+  total: number;
+  error?: string;
 }
 
 type BusyAction = "connect" | "analyze" | "generate" | "insert" | null;
@@ -35,6 +44,13 @@ async function post<T>(path: string, payload: unknown): Promise<T> {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(payload),
   });
+  const result = (await response.json()) as T & { error?: string };
+  if (!response.ok) throw new Error(result.error ?? `Request failed (${response.status}).`);
+  return result;
+}
+
+async function get<T>(path: string): Promise<T> {
+  const response = await fetch(path);
   const result = (await response.json()) as T & { error?: string };
   if (!response.ok) throw new Error(result.error ?? `Request failed (${response.status}).`);
   return result;
@@ -116,8 +132,11 @@ export default function App() {
   const [analysis, setAnalysis] = useState<TableAnalysis | null>(null);
   const [prompt, setPrompt] = useState("Generate 1,000 realistic users with English names.");
   const [count, setCount] = useState("1000");
+  const [hfToken, setHfToken] = useState("");
+  const [model, setModel] = useState("Qwen/Qwen2.5-7B-Instruct");
   const [generated, setGenerated] = useState<GeneratedResult | null>(null);
   const [confirmInsert, setConfirmInsert] = useState(false);
+  const [insertProgress, setInsertProgress] = useState<InsertProgress | null>(null);
   const [busy, setBusy] = useState<BusyAction>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -133,12 +152,19 @@ export default function App() {
   );
   const previewColumns = analysis?.columns.filter((column) => !column.generated).slice(0, 5) ?? [];
   const previewRows = generated?.rows.slice(0, 10) ?? [];
+  const rowCount = Number(count);
+  const validRowCount = Number.isInteger(rowCount) && rowCount >= 1 && rowCount <= 1_000_000;
 
   function clearResults() {
     setAnalysis(null);
+    clearGenerated();
+    setNotice("");
+  }
+
+  function clearGenerated() {
     setGenerated(null);
     setConfirmInsert(false);
-    setNotice("");
+    setInsertProgress(null);
   }
 
   function changeProvider(value: Provider) {
@@ -195,12 +221,15 @@ export default function App() {
     setError("");
     setNotice("");
     setConfirmInsert(false);
+    setInsertProgress(null);
     try {
       const result = await post<GeneratedResult>("/api/generate", {
         connection,
         table: selectedTable,
         prompt,
         count: Number(count),
+        hfToken,
+        model,
       });
       setGenerated(result);
     } catch (caught) {
@@ -216,16 +245,41 @@ export default function App() {
     setBusy("insert");
     setError("");
     setNotice("");
+    let jobStarted = false;
     try {
-      const result = await post<{ inserted: number }>("/api/insert", {
+      const { jobId } = await post<{ jobId: string }>("/api/insert", {
         connection,
         table: selectedTable,
-        rows: generated.rows,
+        generationId: generated.generationId,
       });
-      setNotice(`${result.inserted.toLocaleString()} rows inserted into ${tableLabel(selectedTable)}.`);
+      jobStarted = true;
       setConfirmInsert(false);
-      setGenerated(null);
+      setInsertProgress({
+        status: "running",
+        inserted: 0,
+        total: generated.count,
+      });
+      while (true) {
+        await new Promise((resolve) => setTimeout(resolve, 750));
+        const progress = await get<InsertProgress>(`/api/insert/${encodeURIComponent(jobId)}`);
+        setInsertProgress(progress);
+        if (progress.status === "completed") {
+          setNotice(`${progress.inserted.toLocaleString()} rows inserted into ${tableLabel(selectedTable)}.`);
+          setGenerated(null);
+          break;
+        }
+        if (progress.status === "failed") {
+          throw new Error(
+            `Insert stopped after ${progress.inserted.toLocaleString()} of ${progress.total.toLocaleString()} rows. ${progress.error ?? ""}`,
+          );
+        }
+      }
     } catch (caught) {
+      if (jobStarted) {
+        setInsertProgress((progress) =>
+          progress?.status === "running" ? { ...progress, status: "unknown" } : progress,
+        );
+      }
       setError(caught instanceof Error ? caught.message : "Could not insert the generated rows.");
     } finally {
       setBusy(null);
@@ -270,6 +324,7 @@ export default function App() {
                   key={item}
                   onClick={() => changeProvider(item)}
                   aria-pressed={provider === item}
+                  disabled={busy !== null}
                 >
                   {providerDetails[item].label}
                 </button>
@@ -285,6 +340,7 @@ export default function App() {
               spellCheck={false}
               placeholder={providerDetails[provider].placeholder}
               value={uri}
+              disabled={busy !== null}
               onChange={(event) => {
                 setUri(event.target.value);
                 setTables([]);
@@ -301,6 +357,7 @@ export default function App() {
                   type="text"
                   placeholder="my_database"
                   value={database}
+                  disabled={busy !== null}
                   onChange={(event) => {
                     setDatabase(event.target.value);
                     setTables([]);
@@ -322,6 +379,7 @@ export default function App() {
                   id="table-select"
                   className="text-input"
                   value={selectedIndex}
+                  disabled={busy !== null}
                   onChange={(event) => {
                     setSelectedIndex(event.target.value);
                     clearResults();
@@ -375,7 +433,10 @@ export default function App() {
                 id="prompt"
                 value={prompt}
                 maxLength={4000}
-                onChange={(event) => setPrompt(event.target.value)}
+                onChange={(event) => {
+                  setPrompt(event.target.value);
+                  clearGenerated();
+                }}
                 placeholder="e.g. 1,000 friendly English-speaking users with realistic names and unique email addresses"
                 disabled={!analysis || busy !== null}
                 rows={4}
@@ -386,23 +447,71 @@ export default function App() {
               </div>
             </div>
 
+            <div className="ai-settings">
+              <div className="ai-settings-fields">
+                <div className="ai-token-field">
+                  <label className="field-label" htmlFor="hf-token">Hugging Face access token</label>
+                  <input
+                    id="hf-token"
+                    className="text-input"
+                    type="password"
+                    autoComplete="off"
+                    spellCheck={false}
+                    placeholder="hf_..."
+                    value={hfToken}
+                    onChange={(event) => {
+                      setHfToken(event.target.value);
+                      clearGenerated();
+                    }}
+                    disabled={busy !== null}
+                  />
+                </div>
+                <div className="ai-model-field">
+                  <label className="field-label" htmlFor="hf-model">Model</label>
+                  <input
+                    id="hf-model"
+                    className="text-input"
+                    type="text"
+                    spellCheck={false}
+                    value={model}
+                    onChange={(event) => {
+                      setModel(event.target.value);
+                      clearGenerated();
+                    }}
+                    disabled={busy !== null}
+                  />
+                </div>
+              </div>
+              <a className="hf-token-link" href="https://huggingface.co/settings/tokens/new?ownUserPermissions=inference.serverless.write&tokenType=fineGrained" target="_blank" rel="noreferrer">
+                Create a free Hugging Face token <Icon name="arrow" size={12} />
+              </a>
+              <a className="hf-token-link hf-model-link" href="https://huggingface.co/playground" target="_blank" rel="noreferrer">
+                Browse available chat models <Icon name="arrow" size={12} />
+              </a>
+            </div>
+
             <div className="generation-controls">
               <div className="count-field">
-                <label className="field-label" htmlFor="row-count">Number of rows</label>
+                <label className="field-label" htmlFor="row-count">
+                  Number of rows <span className="count-limit">up to 1,000,000</span>
+                </label>
                 <div className="count-input-wrap">
                   <input
                     id="row-count"
                     type="number"
                     min="1"
-                    max="10000"
+                    max="1000000"
                     value={count}
-                    onChange={(event) => setCount(event.target.value)}
+                    onChange={(event) => {
+                      setCount(event.target.value);
+                      clearGenerated();
+                    }}
                     disabled={!analysis || busy !== null}
                   />
                   <span>rows</span>
                 </div>
               </div>
-              <button type="button" className="button button-accent generate-button" onClick={generate} disabled={!analysis || busy !== null || !prompt.trim()}>
+              <button type="button" className="button button-accent generate-button" onClick={generate} disabled={!analysis || busy !== null || !prompt.trim() || !hfToken.trim() || !model.trim() || !validRowCount}>
                 {busy === "generate" ? <span className="spinner" /> : <Icon name="sparkles" size={17} />}
                 {busy === "generate" ? "Making your data..." : "Generate mock data"}
                 {busy !== "generate" && <Icon name="arrow" size={16} />}
@@ -411,7 +520,7 @@ export default function App() {
 
             <div className="rag-note">
               <span className="rag-mark">R</span>
-              <span><strong>Context-aware by design.</strong> mutit uses your schema and relevant sample rows to guide generation. Set <code>OPENAI_API_KEY</code> to use an OpenAI-compatible model; without it, generation runs locally.</span>
+              <span><strong>Hugging Face Inference API.</strong> Your prompt, schema, and up to 8 relevant sample rows are sent to Hugging Face and its selected inference provider. The token is used for that request and is not saved. Free usage is quota-limited and model availability can change.</span>
             </div>
 
             {error && <div className="message message-error" role="alert">{error}</div>}
@@ -434,9 +543,9 @@ export default function App() {
                 <div className="preview-heading">
                   <div>
                     <span className="preview-kicker">MOCK DATA PREVIEW</span>
-                    <h3>{generated.rows.length.toLocaleString()} rows, ready to go</h3>
+                    <h3>{generated.count.toLocaleString()} rows, ready to go</h3>
                   </div>
-                  <span className="preview-mode">{generated.generator === "ai" ? "AI seeds · local expansion" : "Local generation"}</span>
+                  <span className="preview-mode">Hugging Face AI seeds · local expansion</span>
                 </div>
                 {generated.retrievedCount > 0 && (
                   <p className="retrieval-caption">Generation used {generated.retrievedCount} relevant sample rows as context.</p>
@@ -456,9 +565,26 @@ export default function App() {
                   </table>
                 </div>
                 <div className="insert-actions">
-                  {confirmInsert ? (
+                  {insertProgress?.status === "running" ? (
+                    <div className="insert-progress">
+                      <div className="insert-progress-copy">
+                        Inserting {insertProgress.inserted.toLocaleString()} of {insertProgress.total.toLocaleString()} rows
+                      </div>
+                      <progress value={insertProgress.inserted} max={insertProgress.total} aria-label="Rows inserted" />
+                    </div>
+                  ) : insertProgress?.status === "unknown" ? (
+                    <span className="insert-hint">
+                      Progress connection lost. The job may still be running; verify the database before retrying.
+                    </span>
+                  ) : insertProgress?.status === "failed" ? (
                     <>
-                      <span className="confirm-copy">Insert {generated.rows.length.toLocaleString()} rows into <strong>{selectedTable ? tableLabel(selectedTable) : "this table"}</strong>?</span>
+                      <span className="insert-hint">
+                        Some batches may already be committed. Check the database before retrying.
+                      </span>
+                    </>
+                  ) : confirmInsert ? (
+                    <>
+                      <span className="confirm-copy">Insert {generated.count.toLocaleString()} rows into <strong>{selectedTable ? tableLabel(selectedTable) : "this table"}</strong> in batches?</span>
                       <button type="button" className="button button-outline cancel-button" onClick={() => setConfirmInsert(false)} disabled={busy !== null}>Cancel</button>
                       <button type="button" className="button button-accent insert-button" onClick={insert} disabled={busy !== null}>
                         {busy === "insert" ? <span className="spinner" /> : <Icon name="check" size={16} />}
@@ -467,7 +593,7 @@ export default function App() {
                     </>
                   ) : (
                     <>
-                      <span className="insert-hint">Only the first 10 rows are shown.</span>
+                      <span className="insert-hint">Showing 10 preview rows. Inserts run in batches with progress.</span>
                       <button type="button" className="button button-dark insert-button" onClick={() => setConfirmInsert(true)} disabled={busy !== null}>
                         Insert into database <Icon name="arrow" size={15} />
                       </button>

@@ -51,9 +51,15 @@ async function openMysql(connection: ConnectionConfig) {
 }
 
 async function openMongo(connection: ConnectionConfig): Promise<{ client: MongoClient; db: Db }> {
+  const database = parseMongoDatabase(connection);
   const client = new MongoClient(connection.uri, { serverSelectionTimeoutMS: 10_000 });
   await client.connect();
-  return { client, db: client.db(parseMongoDatabase(connection)) };
+  try {
+    return { client, db: client.db(database) };
+  } catch (error) {
+    await client.close();
+    throw error;
+  }
 }
 
 export async function listTables(connection: ConnectionConfig): Promise<TableRef[]> {
@@ -96,8 +102,12 @@ export async function listTables(connection: ConnectionConfig): Promise<TableRef
 
   const { client, db } = await openMongo(connection);
   try {
-    const collections = await db.listCollections({}, { nameOnly: true }).toArray();
-    return collections.map((collection) => ({ name: collection.name }));
+    const collections = await db
+      .listCollections({}, { nameOnly: true })
+      .toArray();
+    return collections
+      .filter((collection) => collection.type !== "view")
+      .map((collection) => ({ name: collection.name }));
   } finally {
     await client.close();
   }
@@ -133,6 +143,7 @@ async function analyzePostgres(
        JOIN information_schema.key_column_usage kcu
          ON tc.constraint_name = kcu.constraint_name
         AND tc.table_schema = kcu.table_schema
+        AND tc.table_name = kcu.table_name
        WHERE tc.constraint_type = 'PRIMARY KEY'
          AND tc.table_schema = $1 AND tc.table_name = $2`,
       [schema, table.name],
@@ -165,12 +176,12 @@ async function analyzeMysql(
     const [columnRows] = await db.query<
       Array<
         RowDataPacket & {
-        COLUMN_NAME: string;
-        DATA_TYPE: string;
-        IS_NULLABLE: string;
-        COLUMN_DEFAULT: unknown;
-        EXTRA: string;
-        COLUMN_KEY: string;
+          COLUMN_NAME: string;
+          DATA_TYPE: string;
+          IS_NULLABLE: string;
+          COLUMN_DEFAULT: unknown;
+          EXTRA: string;
+          COLUMN_KEY: string;
         }
       >
     >(
@@ -227,7 +238,9 @@ async function analyzeMongo(
     );
     const fieldNames = [...new Set(samples.flatMap((sample) => Object.keys(sample)))];
     const columns: ColumnInfo[] = fieldNames.map((name) => {
-      const values = samples.map((sample) => sample[name]).filter((value) => value != null);
+      const values = documents
+        .map((document) => document[name])
+        .filter((value) => value != null);
       return {
         name,
         dataType: values.length ? inferMongoType(values[0]) : "unknown",
@@ -374,20 +387,20 @@ async function insertMongo(
   }
 }
 
-export async function insertRows(
+export async function insertRowsBatch(
   connection: ConnectionConfig,
   table: TableRef,
+  columns: ColumnInfo[],
   rows: Record<string, unknown>[],
 ): Promise<number> {
   if (!rows.length) throw new Error("There are no generated rows to insert.");
-  if (rows.length > 10_000) throw new Error("A single insert is limited to 10,000 rows.");
-  const analysis = await analyzeTable(connection, table);
-  const normalized = normalizeRows(rows, analysis.columns);
+  if (rows.length > 10_000) throw new Error("An insert batch is limited to 10,000 rows.");
+  const normalized = normalizeRows(rows, columns);
 
   if (connection.provider === "postgres") {
-    await insertPostgres(connection, table, analysis.columns, normalized);
+    await insertPostgres(connection, table, columns, normalized);
   } else if (connection.provider === "mysql") {
-    await insertMysql(connection, table, analysis.columns, normalized);
+    await insertMysql(connection, table, columns, normalized);
   } else {
     await insertMongo(connection, table, normalized);
   }

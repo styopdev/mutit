@@ -1,8 +1,13 @@
 import cors from "cors";
 import express, { type NextFunction, type Request, type Response } from "express";
+import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { analyzeTable, insertRows, isProvider, listTables } from "./database.ts";
-import { generateRows } from "./generator.ts";
+import { analyzeTable, insertRowsBatch, isProvider, listTables } from "./database.ts";
+import {
+  createGenerationPlan,
+  generateRowsBatch,
+  type GenerationPlan,
+} from "./generator.ts";
 import type { ConnectionConfig, TableRef } from "./shared.ts";
 
 class RequestError extends Error {
@@ -64,6 +69,80 @@ function asyncRoute(
   };
 }
 
+interface StoredGeneration extends GenerationPlan {
+  id: string;
+  createdAt: number;
+  status: "ready" | "running" | "completed" | "failed";
+}
+
+interface InsertJob {
+  id: string;
+  generationId: string;
+  total: number;
+  inserted: number;
+  status: "running" | "completed" | "failed";
+  error?: string;
+  updatedAt: number;
+}
+
+const maxRows = 1_000_000;
+const insertBatchSize = 5_000;
+const stateTtlMs = 60 * 60 * 1_000;
+const maxPendingGenerations = 100;
+const generations = new Map<string, StoredGeneration>();
+const insertJobs = new Map<string, InsertJob>();
+let validatingInsertJobs = 0;
+
+function cleanupExpiredState(): void {
+  const cutoff = Date.now() - stateTtlMs;
+  for (const [id, generation] of generations) {
+    if (generation.status !== "running" && generation.createdAt < cutoff) {
+      generations.delete(id);
+    }
+  }
+  for (const [id, job] of insertJobs) {
+    if (job.status !== "running" && job.updatedAt < cutoff) insertJobs.delete(id);
+  }
+}
+
+function sameTable(left: TableRef, right: TableRef): boolean {
+  return left.name === right.name && left.schema === right.schema;
+}
+
+function sameColumns(left: GenerationPlan["analysis"]["columns"], right: GenerationPlan["analysis"]["columns"]): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
+async function runInsertJob(
+  job: InsertJob,
+  generation: StoredGeneration,
+  connection: ConnectionConfig,
+): Promise<void> {
+  try {
+    for (let offset = 0; offset < generation.count; offset += insertBatchSize) {
+      const count = Math.min(insertBatchSize, generation.count - offset);
+      const rows = generateRowsBatch(generation, offset, count);
+      job.inserted += await insertRowsBatch(
+        connection,
+        generation.analysis.table,
+        generation.analysis.columns,
+        rows,
+      );
+      job.updatedAt = Date.now();
+    }
+    job.status = "completed";
+    job.updatedAt = Date.now();
+    generation.status = "completed";
+    generations.delete(generation.id);
+  } catch (error) {
+    job.status = "failed";
+    job.error = error instanceof Error ? error.message : "The insert job failed.";
+    job.updatedAt = Date.now();
+    generation.status = "failed";
+    generations.delete(generation.id);
+  }
+}
+
 const app = express();
 const allowedOrigin = process.env.WEB_ORIGIN ?? "http://127.0.0.1:5173";
 
@@ -101,16 +180,49 @@ app.post(
     const table = parseTable(request.body?.table);
     const prompt = request.body?.prompt;
     const count = request.body?.count;
+    const token = request.body?.hfToken;
+    const model = request.body?.model;
     if (typeof prompt !== "string" || !prompt.trim()) {
       throw new RequestError("Describe the mock data you want to generate.");
     }
     if (prompt.length > 4_000) throw new RequestError("The prompt must be 4,000 characters or fewer.");
-    if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > 10_000) {
-      throw new RequestError("Choose a row count between 1 and 10,000.");
+    if (typeof token !== "string" || !token.trim()) {
+      throw new RequestError("Enter a Hugging Face access token with Inference Providers permission.");
+    }
+    if (token.length > 1_000) throw new RequestError("The Hugging Face token is too long.");
+    if (typeof model !== "string" || !model.trim() || model.length > 200) {
+      throw new RequestError("Enter a valid Hugging Face model ID.");
+    }
+    if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > maxRows) {
+      throw new RequestError(`Choose a row count between 1 and ${maxRows.toLocaleString()}.`);
+    }
+    cleanupExpiredState();
+    if (generations.size >= maxPendingGenerations) {
+      throw new RequestError("Too many pending previews. Wait for old previews to expire or finish an insert.", 429);
     }
     const analysis = await analyzeTable(connection, table);
-    const result = await generateRows(analysis, count, prompt.trim());
-    response.json(result);
+    const result = await createGenerationPlan(
+      analysis,
+      count,
+      prompt.trim(),
+      token.trim(),
+      model.trim(),
+    );
+    const generationId = randomUUID();
+    const generation: StoredGeneration = {
+      ...result.plan,
+      id: generationId,
+      createdAt: Date.now(),
+      status: "ready",
+    };
+    generations.set(generationId, generation);
+    response.json({
+      generationId,
+      count,
+      rows: result.previewRows,
+      retrievedCount: generation.retrievedCount,
+      generator: "huggingface",
+    });
   }),
 );
 
@@ -119,18 +231,71 @@ app.post(
   asyncRoute(async (request, response) => {
     const connection = parseConnection(request.body?.connection);
     const table = parseTable(request.body?.table);
-    if (!Array.isArray(request.body?.rows)) throw new RequestError("Rows must be an array.");
-    const rows = request.body.rows.map((row: unknown, index: number) => {
-      try {
-        return objectValue(row, `Row ${index + 1}`) as Record<string, unknown>;
-      } catch (error) {
-        if (error instanceof RequestError) throw error;
-        throw new RequestError(`Row ${index + 1} must be an object.`);
+    const generationId = request.body?.generationId;
+    if (typeof generationId !== "string" || !generationId) {
+      throw new RequestError("Generate a preview before starting an insert.");
+    }
+    cleanupExpiredState();
+    const generation = generations.get(generationId);
+    if (!generation) {
+      throw new RequestError("This generation expired. Generate a new preview before inserting.", 404);
+    }
+    if (generation.status !== "ready") {
+      throw new RequestError("This generation has already been used or is currently inserting.", 409);
+    }
+    if (!sameTable(generation.analysis.table, table)) {
+      throw new RequestError("The selected table does not match the generated preview.", 409);
+    }
+    const runningJobs = [...insertJobs.values()].filter((job) => job.status === "running").length;
+    if (runningJobs + validatingInsertJobs >= 2) {
+      throw new RequestError("Two insert jobs are already running. Try again shortly.", 429);
+    }
+
+    validatingInsertJobs++;
+    generation.status = "running";
+    try {
+      const currentAnalysis = await analyzeTable(connection, table);
+      if (!sameColumns(generation.analysis.columns, currentAnalysis.columns)) {
+        throw new RequestError("The table schema changed after preview. Analyze the table and generate again.", 409);
       }
-    });
-    const inserted = await insertRows(connection, table, rows);
-    response.json({ inserted });
+    } catch (error) {
+      validatingInsertJobs--;
+      generation.status = "ready";
+      throw error;
+    }
+
+    validatingInsertJobs--;
+    const job: InsertJob = {
+      id: randomUUID(),
+      generationId,
+      total: generation.count,
+      inserted: 0,
+      status: "running",
+      updatedAt: Date.now(),
+    };
+    insertJobs.set(job.id, job);
+    void runInsertJob(job, generation, connection);
+    response.status(202).json({ jobId: job.id });
   }),
+);
+
+app.get(
+  "/api/insert/:jobId",
+  (request, response, next) => {
+    try {
+      cleanupExpiredState();
+      const job = insertJobs.get(request.params.jobId);
+      if (!job) throw new RequestError("The insert job was not found or has expired.", 404);
+      response.json({
+        status: job.status,
+        inserted: job.inserted,
+        total: job.total,
+        ...(job.error ? { error: job.error } : {}),
+      });
+    } catch (error) {
+      next(error);
+    }
+  },
 );
 
 if (process.env.NODE_ENV === "production") {
