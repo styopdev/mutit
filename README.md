@@ -12,6 +12,8 @@ Table analysis reports index names, indexed columns, and unique/primary status f
 
 Requirements: Node.js 22.18 or newer.
 
+The client build targets Chrome 87+, Edge 88+, Firefox 78+, and Safari 14.1+. Internet Explorer is not supported.
+
 ```sh
 npm install
 npm run dev
