@@ -226,6 +226,7 @@ app.post(
       prompt.trim(),
       token.trim(),
       model.trim(),
+      connection.provider,
     );
     const generationId = randomUUID();
     const generation: StoredGeneration = {
@@ -241,6 +242,7 @@ app.post(
       rows: result.previewRows,
       retrievedCount: generation.retrievedCount,
       generator: "huggingface",
+      analysis: generation.analysis,
     });
   }),
 );
@@ -273,10 +275,10 @@ app.post(
     validatingInsertJobs++;
     generation.status = "running";
     try {
-      if (connection.provider === "redis") {
+      if (connection.provider === "redis" || generation.schemaInferred) {
         const availableTables = await listTables(connection);
         if (!availableTables.some((available) => sameTable(available, table))) {
-          throw new RequestError("The Redis key prefix changed after preview. Analyze it and generate again.", 409);
+          throw new RequestError("The selected target changed after preview. Analyze it and generate again.", 409);
         }
       } else {
         const currentAnalysis = await analyzeTable(connection, table);

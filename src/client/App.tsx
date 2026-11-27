@@ -12,6 +12,7 @@ interface GeneratedResult {
   rows: Record<string, unknown>[];
   retrievedCount: number;
   generator: "huggingface";
+  analysis: TableAnalysis;
 }
 
 interface InsertProgress {
@@ -237,6 +238,7 @@ export default function App() {
         hfToken,
         model,
       });
+      setAnalysis(result.analysis);
       setGenerated(result);
     } catch (caught) {
       setGenerated(null);
@@ -460,6 +462,11 @@ export default function App() {
               <div className="empty-analysis">
                 <Icon name="database" size={20} />
                 <span>Connect and analyze a table, collection, or Redis hash prefix to get started.</span>
+              </div>
+            )}
+            {analysis && analysis.columns.length === 0 && (
+              <div className="empty-schema-note" role="status">
+                No fields or sample rows were found. mutit will infer fields from your prompt and generated seed rows.
               </div>
             )}
 

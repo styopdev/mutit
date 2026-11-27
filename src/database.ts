@@ -323,12 +323,69 @@ function inferMongoType(value: unknown): string {
   return "string";
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function mongoValidatorColumns(validator: unknown): ColumnInfo[] {
+  if (!isRecord(validator) || !isRecord(validator.$jsonSchema)) return [];
+  const jsonSchema = validator.$jsonSchema;
+  if (!isRecord(jsonSchema.properties)) return [];
+
+  const required = new Set(
+    Array.isArray(jsonSchema.required)
+      ? jsonSchema.required.filter((name): name is string => typeof name === "string")
+      : [],
+  );
+  const columns = Object.entries(jsonSchema.properties).map(([name, definition]) => {
+    const rawType = isRecord(definition)
+      ? definition.bsonType ?? definition.type
+      : undefined;
+    const types = Array.isArray(rawType) ? rawType : [rawType];
+    const type = types.find((value) => typeof value === "string" && value !== "null");
+    const dataType = typeof type === "string"
+      ? ({
+          int: "integer",
+          long: "integer",
+          double: "number",
+          decimal: "numeric",
+          number: "numeric",
+          bool: "boolean",
+          objectId: "objectId",
+        } as Record<string, string>)[type] ?? type
+      : "unknown";
+    return {
+      name,
+      dataType,
+      nullable: !required.has(name),
+      generated: name === "_id",
+      primary: name === "_id",
+    };
+  });
+
+  if (!columns.some((column) => column.name !== "_id")) return [];
+  if (!columns.some((column) => column.name === "_id")) {
+    columns.push({
+      name: "_id",
+      dataType: "objectId",
+      nullable: false,
+      generated: true,
+      primary: true,
+    });
+  }
+  return columns;
+}
+
 async function analyzeMongo(
   connection: ConnectionConfig,
   table: TableRef,
 ): Promise<TableAnalysis> {
   const { client, db } = await openMongo(connection);
   try {
+    const collectionInfo = await db
+      .listCollections({ name: table.name }, { nameOnly: false })
+      .next();
+    if (!collectionInfo) throw new Error("The selected collection is no longer available.");
     const documents = await db
       .collection<Document>(table.name)
       .find({})
@@ -338,7 +395,7 @@ async function analyzeMongo(
       (document) => JSON.parse(JSON.stringify(document)) as Record<string, unknown>,
     );
     const fieldNames = [...new Set(samples.flatMap((sample) => Object.keys(sample)))];
-    const columns: ColumnInfo[] = fieldNames.map((name) => {
+    let columns: ColumnInfo[] = fieldNames.map((name) => {
       const values = documents
         .map((document) => document[name])
         .filter((value) => value != null);
@@ -351,7 +408,7 @@ async function analyzeMongo(
       };
     });
     if (!columns.length) {
-      throw new Error("This collection has no sample documents to infer a schema from.");
+      columns = mongoValidatorColumns(collectionInfo.options?.validator);
     }
     const indexDescriptions = await db.collection(table.name).listIndexes().toArray();
     const indexes: IndexInfo[] = indexDescriptions.map((index) => ({
@@ -413,12 +470,6 @@ async function analyzeRedis(
       }
       if (samples.length >= sampleLimit || pagesScanned >= 100) break;
     }
-    if (!samples.length) {
-      throw new Error(
-        `No Redis hashes found for prefix "${prefix}" in the first ${pagesScanned} SCAN pages.`,
-      );
-    }
-
     const fieldNames = [...new Set(samples.flatMap((sample) => Object.keys(sample)))].sort();
     const columns: ColumnInfo[] = fieldNames.map((name) => {
       const values = samples.flatMap((sample) => (

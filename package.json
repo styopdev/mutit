@@ -3,11 +3,12 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Prompt-driven synthetic data generation for PostgreSQL, MySQL, and MongoDB",
+  "description": "Prompt-driven synthetic data generation for PostgreSQL, MySQL, MongoDB, and Redis",
   "scripts": {
     "dev": "concurrently -k \"node --watch src/server.ts\" \"vite --host 127.0.0.1\"",
     "build": "tsc -p tsconfig.json && vite build",
-    "start": "node dist/server.js"
+    "start": "node dist/server.js",
+    "test": "node --test tests/generator.test.mjs"
   },
   "dependencies": {
     "cors": "^2.8.5",
