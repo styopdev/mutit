@@ -113,6 +113,13 @@ function sameColumns(left: GenerationPlan["analysis"]["columns"], right: Generat
   return JSON.stringify(left) === JSON.stringify(right);
 }
 
+function sameIndexes(
+  left: GenerationPlan["analysis"]["indexes"],
+  right: GenerationPlan["analysis"]["indexes"],
+): boolean {
+  return JSON.stringify(left) === JSON.stringify(right);
+}
+
 async function runInsertJob(
   job: InsertJob,
   generation: StoredGeneration,
@@ -255,7 +262,10 @@ app.post(
     generation.status = "running";
     try {
       const currentAnalysis = await analyzeTable(connection, table);
-      if (!sameColumns(generation.analysis.columns, currentAnalysis.columns)) {
+      if (
+        !sameColumns(generation.analysis.columns, currentAnalysis.columns) ||
+        !sameIndexes(generation.analysis.indexes, currentAnalysis.indexes)
+      ) {
         throw new RequestError("The table schema changed after preview. Analyze the table and generate again.", 409);
       }
     } catch (error) {

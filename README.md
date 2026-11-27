@@ -6,6 +6,8 @@ Prompt-driven mock data generation for PostgreSQL, MySQL, and MongoDB.
 
 Connect to a database, select a table or collection, and describe the data you need. mutit inspects the schema and a small sample of existing records, generates mock rows, and lets you preview them before explicitly inserting them.
 
+Table analysis reports index names, indexed columns, and unique/primary status for PostgreSQL, MySQL, and MongoDB. Requests of 100,000 rows or more show an index-maintenance warning when indexes are present. Indexes are never disabled or modified; unique indexes can still reject generated duplicates.
+
 ## Run locally
 
 Requirements: Node.js 22.18 or newer.
@@ -40,7 +42,7 @@ Benchmark with the target database and table before relying on million-row jobs.
 ## Safety and current scope
 
 - Database credentials are held only in the browser's in-memory form state and sent to the local API for each request; mutit does not save them.
-- The Hugging Face token is held in browser memory, sent to the local API, and forwarded to Hugging Face as an authorization header for generation; mutit does not save it. The prompt, schema, and selected sample rows are also sent to Hugging Face and its inference provider; do not use this with sensitive production data.
+- The Hugging Face token is held in browser memory, sent to the local API, and forwarded to Hugging Face as an authorization header for generation; mutit does not save it. The prompt, schema (including index metadata), and selected sample rows are also sent to Hugging Face and its inference provider; do not use this with sensitive production data.
 - Connections are read for table discovery and analysis. Inserts happen only after preview and a separate confirmation.
 - The API binds to `127.0.0.1` by default. Keep it local and use database credentials with only the permissions you need.
 - Preview plans and insert-job state are kept in server memory for up to one hour. Restarting the server loses pending previews and job progress; it does not undo batches already inserted.

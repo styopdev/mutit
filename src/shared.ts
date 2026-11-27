@@ -19,8 +19,16 @@ export interface ColumnInfo {
   primary: boolean;
 }
 
+export interface IndexInfo {
+  name: string;
+  columns: string[];
+  unique: boolean;
+  primary: boolean;
+}
+
 export interface TableAnalysis {
   table: TableRef;
   columns: ColumnInfo[];
+  indexes: IndexInfo[];
   samples: Record<string, unknown>[];
 }

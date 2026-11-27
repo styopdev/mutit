@@ -4,6 +4,7 @@ import { Client } from "pg";
 import type {
   ColumnInfo,
   ConnectionConfig,
+  IndexInfo,
   Provider,
   TableAnalysis,
   TableRef,
@@ -158,10 +159,45 @@ async function analyzePostgres(
     }));
     if (!columns.length) throw new Error("The selected table was not found or has no columns.");
 
+    const indexResult = await client.query<{
+      index_name: string;
+      columns: string[];
+      is_unique: boolean;
+      is_primary: boolean;
+    }>(
+      `SELECT index_class.relname AS index_name,
+              COALESCE(
+                array_agg(attribute.attname ORDER BY index_column.ordinality)
+                  FILTER (WHERE attribute.attname IS NOT NULL),
+                ARRAY[]::name[]
+              ) AS columns,
+              index_info.indisunique AS is_unique,
+              index_info.indisprimary AS is_primary
+       FROM pg_index index_info
+       JOIN pg_class table_class ON table_class.oid = index_info.indrelid
+       JOIN pg_class index_class ON index_class.oid = index_info.indexrelid
+       JOIN pg_namespace table_schema ON table_schema.oid = table_class.relnamespace
+       LEFT JOIN LATERAL unnest(index_info.indkey) WITH ORDINALITY
+         AS index_column(attnum, ordinality) ON true
+       LEFT JOIN pg_attribute attribute
+         ON attribute.attrelid = table_class.oid
+        AND attribute.attnum = index_column.attnum
+       WHERE table_schema.nspname = $1 AND table_class.relname = $2
+       GROUP BY index_class.relname, index_info.indisunique, index_info.indisprimary
+       ORDER BY index_class.relname`,
+      [schema, table.name],
+    );
+    const indexes: IndexInfo[] = indexResult.rows.map((index) => ({
+      name: index.index_name,
+      columns: index.columns,
+      unique: index.is_unique,
+      primary: index.is_primary,
+    }));
+
     const rows = await client.query(
       `SELECT * FROM ${quotePostgres(schema)}.${quotePostgres(table.name)} LIMIT ${sampleLimit}`,
     );
-    return { table, columns, samples: rows.rows as Record<string, unknown>[] };
+    return { table, columns, indexes, samples: rows.rows as Record<string, unknown>[] };
   } finally {
     await client.end();
   }
@@ -202,11 +238,42 @@ async function analyzeMysql(
     }));
     if (!columns.length) throw new Error("The selected table was not found or has no columns.");
 
+    const [indexRows] = await db.query<
+      Array<
+        RowDataPacket & {
+          INDEX_NAME: string;
+          COLUMN_NAME: string | null;
+          NON_UNIQUE: number;
+        }
+      >
+    >(
+      `SELECT INDEX_NAME, COLUMN_NAME, NON_UNIQUE
+       FROM information_schema.statistics
+       WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ?
+       ORDER BY INDEX_NAME, SEQ_IN_INDEX`,
+      [table.schema ?? connection.database ?? null, table.name],
+    );
+    const indexMap = new Map<string, IndexInfo>();
+    for (const row of indexRows) {
+      let index = indexMap.get(row.INDEX_NAME);
+      if (!index) {
+        index = {
+          name: row.INDEX_NAME,
+          columns: [],
+          unique: Number(row.NON_UNIQUE) === 0,
+          primary: row.INDEX_NAME === "PRIMARY",
+        };
+        indexMap.set(row.INDEX_NAME, index);
+      }
+      if (row.COLUMN_NAME) index.columns.push(row.COLUMN_NAME);
+    }
+    const indexes = [...indexMap.values()];
+
     const qualifiedTable = table.schema
       ? `${quoteMysql(table.schema)}.${quoteMysql(table.name)}`
       : quoteMysql(table.name);
     const [samples] = await db.query(`SELECT * FROM ${qualifiedTable} LIMIT ${sampleLimit}`);
-    return { table, columns, samples: samples as Record<string, unknown>[] };
+    return { table, columns, indexes, samples: samples as Record<string, unknown>[] };
   } finally {
     await db.end();
   }
@@ -252,7 +319,14 @@ async function analyzeMongo(
     if (!columns.length) {
       throw new Error("This collection has no sample documents to infer a schema from.");
     }
-    return { table, columns, samples };
+    const indexDescriptions = await db.collection(table.name).listIndexes().toArray();
+    const indexes: IndexInfo[] = indexDescriptions.map((index) => ({
+      name: index.name,
+      columns: Object.keys(index.key),
+      unique: index.unique === true,
+      primary: index.name === "_id_",
+    }));
+    return { table, columns, indexes, samples };
   } finally {
     await client.close();
   }

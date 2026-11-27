@@ -535,6 +535,35 @@ export default function App() {
                   ))}
                   {analysis.columns.length > 8 && <span className="column-more">+{analysis.columns.length - 8} more</span>}
                 </div>
+                <div className="index-report">
+                  <div className="index-report-heading">
+                    <span>INDEXES</span>
+                    <strong>
+                      {analysis.indexes.length} detected
+                      {analysis.indexes.some((index) => index.unique) &&
+                        ` · ${analysis.indexes.filter((index) => index.unique).length} unique`}
+                    </strong>
+                  </div>
+                  {analysis.indexes.length ? (
+                    <div className="index-chips">
+                      {analysis.indexes.slice(0, 6).map((index) => (
+                        <span className="index-chip" key={index.name}>
+                          {index.name}
+                          <i>
+                            {index.columns.length ? index.columns.join(", ") : "expression"}
+                            {" · "}
+                            {index.primary ? "primary" : index.unique ? "unique" : "non-unique"}
+                          </i>
+                        </span>
+                      ))}
+                      {analysis.indexes.length > 6 && (
+                        <span className="column-more">+{analysis.indexes.length - 6} more</span>
+                      )}
+                    </div>
+                  ) : (
+                    <span className="index-empty">No indexes reported for this table.</span>
+                  )}
+                </div>
               </div>
             )}
 
@@ -549,6 +578,17 @@ export default function App() {
                 </div>
                 {generated.retrievedCount > 0 && (
                   <p className="retrieval-caption">Generation used {generated.retrievedCount} relevant sample rows as context.</p>
+                )}
+                {generated.count >= 100_000 && analysis && analysis.indexes.length > 0 && (
+                  <div className="index-warning" role="note">
+                    <strong>Large insert: index maintenance</strong>
+                    <span>
+                      The database will update {analysis.indexes.length} indexes for every row.
+                      {analysis.indexes.some((index) => index.unique) &&
+                        " Unique indexes may reject duplicate generated values."}{" "}
+                      Mutit leaves all indexes enabled.
+                    </span>
+                  </div>
                 )}
                 <div className="preview-table-wrap">
                   <table className="preview-table">
