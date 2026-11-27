@@ -25,6 +25,64 @@ interface ColumnSamples {
   uniqueExamples: unknown[];
 }
 
+function numericExamples(values: unknown[]): number[] {
+  return values
+    .map((value) => {
+      if (typeof value === "number") return value;
+      if (typeof value === "string" && value.trim()) return Number(value);
+      return Number.NaN;
+    })
+    .filter(Number.isFinite);
+}
+
+function needsLocalUniqueValue(column: ColumnInfo): boolean {
+  const name = column.name.toLowerCase();
+  const type = column.dataType.toLowerCase();
+  return (
+    (/^(id|.*_id)$/.test(name) && /int|serial|number/.test(type)) ||
+    name.includes("email") ||
+    name.includes("e_mail") ||
+    (name.includes("user") && name.includes("name"))
+  );
+}
+
+function sameJsonValue(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (Array.isArray(left) || Array.isArray(right)) {
+    return (
+      Array.isArray(left) &&
+      Array.isArray(right) &&
+      left.length === right.length &&
+      left.every((value, index) => sameJsonValue(value, right[index]))
+    );
+  }
+  if (
+    typeof left !== "object" ||
+    left === null ||
+    typeof right !== "object" ||
+    right === null
+  ) {
+    return false;
+  }
+  const leftKeys = Object.keys(left);
+  const rightKeys = Object.keys(right);
+  return (
+    leftKeys.length === rightKeys.length &&
+    leftKeys.every(
+      (key) =>
+        Object.hasOwn(right, key) &&
+        sameJsonValue(
+          Reflect.get(left, key),
+          Reflect.get(right, key),
+        ),
+    )
+  );
+}
+
+function isAllowedEnumValue(column: ColumnInfo, value: unknown): boolean {
+  return column.enumValues?.some((option) => sameJsonValue(option, value)) ?? false;
+}
+
 function generatedValue(
   column: ColumnInfo,
   rowIndex: number,
@@ -35,21 +93,46 @@ function generatedValue(
   const type = column.dataType.toLowerCase();
   const { examples, uniqueExamples } = samples;
 
+  if (column.enumValues !== undefined) {
+    if (!column.enumValues.length) {
+      throw new Error(`Column "${column.name}" has no allowed enum values.`);
+    }
+    const seedValues = uniqueExamples.filter((value) => isAllowedEnumValue(column, value));
+    return seedValues.length
+      ? seedValues[rowIndex % seedValues.length]
+      : column.enumValues[rowIndex % column.enumValues.length];
+  }
+
   if (name.includes("email") || name.includes("e_mail")) {
-    const example = uniqueExamples.find(
-      (value): value is string => typeof value === "string" && value.includes("@"),
+    const emailExamples = uniqueExamples.filter(
+      (value): value is string =>
+        typeof value === "string" &&
+        value.indexOf("@") > 0 &&
+        value.indexOf("@") === value.lastIndexOf("@") &&
+        value.indexOf("@") < value.length - 1,
     );
-    if (example) {
+    if (emailExamples.length) {
+      const example = emailExamples[rowIndex % emailExamples.length];
       const [localPart, domain] = example.split("@", 2);
       return `${localPart}.${rowIndex + 1}@${domain}`;
     }
+    if (!column.nullable) {
+      throw new Error(`No valid AI-generated email seed is available for column "${column.name}".`);
+    }
   }
   if (name.includes("user") && name.includes("name")) {
-    const example = uniqueExamples.find((value): value is string => typeof value === "string");
-    if (example) return `${example.replace(/\d+$/, "")}${rowIndex + 1}`;
+    const usernameExamples = uniqueExamples.filter(
+      (value): value is string => typeof value === "string",
+    );
+    if (usernameExamples.length) {
+      const example = usernameExamples[rowIndex % usernameExamples.length];
+      return `${example.replace(/\d+$/, "")}${rowIndex + 1}`;
+    }
   }
-  if (/^(id|.*_id)$/.test(name) && /int|serial|number|objectid/.test(type)) {
-    return rowIndex + 1;
+  if (needsLocalUniqueValue(column) && /^(id|.*_id)$/.test(name)) {
+    const ids = numericExamples(examples);
+    const maximumId = ids.reduce((maximum, value) => Math.max(maximum, value), 0);
+    return maximumId + rowIndex + 1;
   }
   if (/^(is_|has_|can_)/.test(name) || /bool/.test(type)) return rowIndex % 2 === 0;
   if (/date|time|_at$/.test(name) || /date|time/.test(type)) {
@@ -59,12 +142,12 @@ function generatedValue(
       : date.toISOString();
   }
   if (/int|serial/.test(type)) {
-    const values = examples.filter((value): value is number => typeof value === "number");
+    const values = numericExamples(examples);
     const floor = values.length ? Math.min(...values) : 1;
     return floor + rowIndex + 1;
   }
   if (/numeric|decimal|double|real|float/.test(type)) {
-    const values = examples.filter((value): value is number => typeof value === "number");
+    const values = numericExamples(examples);
     const floor = values.length ? Math.min(...values) : 10;
     return Math.round((floor + ((rowIndex * 17) % 500) / 10) * 100) / 100;
   }
@@ -315,9 +398,17 @@ export function generateRowsBatch(
   );
   return Array.from({ length: count }, (_, index) => {
     const rowIndex = offset + index;
-    return {
-      ...createLocalRow(rowIndex),
-      ...(rowIndex < plan.seedRows.length ? plan.seedRows[rowIndex] : {}),
-    };
+    const row = createLocalRow(rowIndex);
+    const seedRow = plan.seedRows[rowIndex];
+    if (!seedRow) return row;
+    for (const [name, value] of Object.entries(seedRow)) {
+      const column = plan.analysis.columns.find((item) => item.name === name);
+      if (column?.enumValues !== undefined) {
+        if (isAllowedEnumValue(column, value)) row[name] = value;
+      } else if (!column || !needsLocalUniqueValue(column)) {
+        row[name] = value;
+      }
+    }
+    return row;
   });
 }

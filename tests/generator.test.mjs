@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createGenerationPlan, generateRowsBatch } from "../src/generator.ts";
+import { parseMysqlEnumValues } from "../src/database.ts";
 
-async function createEmptyTargetPlan(provider, modelRows) {
+async function createPlan(analysis, provider, modelRows, count = 21) {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => new Response(
     JSON.stringify({
@@ -12,13 +13,8 @@ async function createEmptyTargetPlan(provider, modelRows) {
   );
   try {
     return await createGenerationPlan(
-      {
-        table: { name: provider === "redis" ? "users:" : "users" },
-        columns: [],
-        indexes: [],
-        samples: [],
-      },
-      21,
+      analysis,
+      count,
       "Generate users with a name and age",
       "test-token",
       "test-model",
@@ -27,6 +23,19 @@ async function createEmptyTargetPlan(provider, modelRows) {
   } finally {
     globalThis.fetch = originalFetch;
   }
+}
+
+async function createEmptyTargetPlan(provider, modelRows) {
+  return createPlan(
+    {
+      table: { name: provider === "redis" ? "users:" : "users" },
+      columns: [],
+      indexes: [],
+      samples: [],
+    },
+    provider,
+    modelRows,
+  );
 }
 
 test("empty MongoDB target infers fields and leaves _id to MongoDB", async () => {
@@ -67,4 +76,99 @@ test("empty Redis prefix infers fields for hash generation", async () => {
   assert.deepEqual(Object.keys(generated).sort(), ["age", "brand", "name"]);
   assert.ok(["Nexa Electronics", "Asterion Motors"].includes(generated.brand));
   assert.notEqual(generated.name, "John Smith");
+});
+
+test("local expansion advances numeric IDs and uses AI seed values for Redis strings", async () => {
+  const rows = Array.from({ length: 20 }, (_, index) => ({
+    id: index + 1,
+    age: String(30 + index),
+    email: `seed${index}@model.test`,
+    username: `model_user${index}`,
+    brand: index % 2 ? "Nexa Electronics" : "Asterion Motors",
+  }));
+  const { plan } = await createPlan(
+    {
+      table: { name: "users:" },
+      columns: [
+        { name: "id", dataType: "integer", nullable: false, generated: false, primary: true },
+        { name: "age", dataType: "integer", nullable: false, generated: false, primary: false },
+        { name: "email", dataType: "string", nullable: false, generated: false, primary: false },
+        { name: "username", dataType: "string", nullable: false, generated: false, primary: false },
+        { name: "brand", dataType: "string", nullable: false, generated: false, primary: false },
+      ],
+      indexes: [],
+      samples: [{ id: "5000", age: "47", email: "existing@example.test", username: "existing_user", brand: "Existing Brand" }],
+    },
+    "redis",
+    rows,
+  );
+
+  const generatedSeeds = generateRowsBatch(plan, 0, 20);
+  assert.deepEqual(generatedSeeds.map((row) => row.id), Array.from({ length: 20 }, (_, i) => 5001 + i));
+  assert.equal(new Set(generatedSeeds.map((row) => row.email)).size, 20);
+  assert.equal(new Set(generatedSeeds.map((row) => row.username)).size, 20);
+
+  const generated = generateRowsBatch(plan, 20, 1)[0];
+  assert.equal(generated.id, 5021);
+  assert.equal(generated.age, 51);
+  assert.equal(generated.email, "seed0.21@model.test");
+  assert.equal(generated.username, "model_user21");
+  assert.equal(generated.brand, "Asterion Motors");
+});
+
+test("required email columns reject unusable AI seed values", async () => {
+  const rows = Array.from({ length: 20 }, () => ({ email: "not-an-email" }));
+  await assert.rejects(
+    createPlan(
+      {
+        table: { name: "users" },
+        columns: [
+          { name: "email", dataType: "string", nullable: false, generated: false, primary: false },
+        ],
+        indexes: [],
+        samples: [],
+      },
+      "postgres",
+      rows,
+    ),
+    /No valid AI-generated email seed/,
+  );
+});
+
+test("enum columns only generate allowed values, including model seed rows", async () => {
+  const rows = Array.from({ length: 20 }, (_, index) => ({
+    status: index % 2 ? "invalid" : "active",
+  }));
+  const { plan } = await createPlan(
+    {
+      table: { name: "orders" },
+      columns: [
+        {
+          name: "status",
+          dataType: "USER-DEFINED",
+          enumValues: ["pending", "active", "complete"],
+          nullable: false,
+          generated: false,
+          primary: false,
+        },
+      ],
+      indexes: [],
+      samples: [],
+    },
+    "postgres",
+    rows,
+  );
+
+  const generated = generateRowsBatch(plan, 0, 21);
+  assert.ok(generated.every((row) => ["pending", "active", "complete"].includes(row.status)));
+  assert.ok(generated.every((row) => row.status !== "invalid"));
+});
+
+test("MySQL enum metadata parser handles escaped quotes and commas", () => {
+  assert.deepEqual(
+    parseMysqlEnumValues(String.raw`enum('pending','in progress','it\'s ready','a,b')`),
+    ["pending", "in progress", "it's ready", "a,b"],
+  );
+  assert.equal(parseMysqlEnumValues("varchar(20)"), undefined);
+  assert.equal(parseMysqlEnumValues("enum('unfinished') trailing"), undefined);
 });

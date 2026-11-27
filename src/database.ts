@@ -22,6 +22,66 @@ function quoteMysql(identifier: string): string {
   return `\`${identifier.replaceAll("`", "``")}\``;
 }
 
+export function parseMysqlEnumValues(columnType: string): string[] | undefined {
+  const declaration = /^enum\s*\(/i.exec(columnType);
+  if (!declaration) return undefined;
+
+  const values: string[] = [];
+  let position = declaration[0].length;
+  const finish = (): string[] | undefined => {
+    position++;
+    return columnType.slice(position).trim() ? undefined : values;
+  };
+  while (position < columnType.length) {
+    while (/\s/.test(columnType[position] ?? "")) position++;
+    if (columnType[position] === ")") return values.length ? finish() : undefined;
+    if (columnType[position] !== "'") return undefined;
+
+    position++;
+    let value = "";
+    let closed = false;
+    while (position < columnType.length) {
+      const character = columnType[position];
+      if (character === "\\") {
+        const escaped = columnType[position + 1];
+        if (escaped === undefined) return undefined;
+        value += ({
+          "0": "\0",
+          b: "\b",
+          n: "\n",
+          r: "\r",
+          t: "\t",
+          Z: "\x1a",
+        } as Record<string, string>)[escaped] ?? escaped;
+        position += 2;
+      } else if (character === "'") {
+        if (columnType[position + 1] === "'") {
+          value += "'";
+          position += 2;
+        } else {
+          position++;
+          closed = true;
+          break;
+        }
+      } else {
+        value += character;
+        position++;
+      }
+    }
+    if (!closed) return undefined;
+    values.push(value);
+
+    while (/\s/.test(columnType[position] ?? "")) position++;
+    if (columnType[position] === ",") {
+      position++;
+      continue;
+    }
+    if (columnType[position] === ")") return finish();
+    return undefined;
+  }
+  return undefined;
+}
+
 function parseMongoDatabase(connection: ConnectionConfig): string {
   if (connection.database?.trim()) return connection.database.trim();
   const database = new URL(connection.uri).pathname.replace(/^\/+/, "").split("/")[0];
@@ -165,12 +225,35 @@ async function analyzePostgres(
       is_nullable: string;
       column_default: string | null;
       is_identity: string;
+      udt_schema: string;
+      udt_name: string;
     }>(
-      `SELECT column_name, data_type, is_nullable, column_default, is_identity
+      `SELECT column_name, data_type, is_nullable, column_default, is_identity,
+              udt_schema, udt_name
        FROM information_schema.columns
        WHERE table_schema = $1 AND table_name = $2
        ORDER BY ordinal_position`,
       [schema, table.name],
+    );
+    const enumResult = await client.query<{
+      column_name: string;
+      enum_values: string[];
+    }>(
+      `SELECT column_info.column_name,
+              array_agg(enum_info.enumlabel ORDER BY enum_info.enumsortorder) AS enum_values
+       FROM information_schema.columns column_info
+       JOIN pg_type pg_type_info
+         ON pg_type_info.typname = column_info.udt_name
+       JOIN pg_namespace pg_type_schema
+         ON pg_type_schema.oid = pg_type_info.typnamespace
+        AND pg_type_schema.nspname = column_info.udt_schema
+       JOIN pg_enum enum_info ON enum_info.enumtypid = pg_type_info.oid
+       WHERE column_info.table_schema = $1 AND column_info.table_name = $2
+       GROUP BY column_info.column_name`,
+      [schema, table.name],
+    );
+    const enumValuesByColumn = new Map(
+      enumResult.rows.map((row) => [row.column_name, row.enum_values]),
     );
     const primaryResult = await client.query<{ column_name: string }>(
       `SELECT kcu.column_name
@@ -187,6 +270,7 @@ async function analyzePostgres(
     const columns: ColumnInfo[] = columnResult.rows.map((column) => ({
       name: column.column_name,
       dataType: column.data_type,
+      enumValues: enumValuesByColumn.get(column.column_name),
       nullable: column.is_nullable === "YES",
       generated: column.is_identity === "YES" || column.column_default !== null,
       primary: primaryColumns.has(column.column_name),
@@ -248,6 +332,7 @@ async function analyzeMysql(
         RowDataPacket & {
           COLUMN_NAME: string;
           DATA_TYPE: string;
+          COLUMN_TYPE: string;
           IS_NULLABLE: string;
           COLUMN_DEFAULT: unknown;
           EXTRA: string;
@@ -255,21 +340,28 @@ async function analyzeMysql(
         }
       >
     >(
-      `SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA, COLUMN_KEY
+      `SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA, COLUMN_KEY
        FROM information_schema.columns
        WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ?
        ORDER BY ORDINAL_POSITION`,
       [table.schema ?? connection.database ?? null, table.name],
     );
-    const columns: ColumnInfo[] = columnRows.map((column) => ({
-      name: column.COLUMN_NAME,
-      dataType: column.DATA_TYPE,
-      nullable: column.IS_NULLABLE === "YES",
-      generated:
-        column.EXTRA.toLowerCase().includes("auto_increment") ||
-        column.COLUMN_DEFAULT !== null,
-      primary: column.COLUMN_KEY === "PRI",
-    }));
+    const columns: ColumnInfo[] = columnRows.map((column) => {
+      const enumValues = parseMysqlEnumValues(column.COLUMN_TYPE);
+      if (/^enum\b/i.test(column.COLUMN_TYPE) && !enumValues) {
+        throw new Error(`Could not read enum choices for column "${column.COLUMN_NAME}".`);
+      }
+      return {
+        name: column.COLUMN_NAME,
+        dataType: column.DATA_TYPE,
+        enumValues,
+        nullable: column.IS_NULLABLE === "YES",
+        generated:
+          column.EXTRA.toLowerCase().includes("auto_increment") ||
+          column.COLUMN_DEFAULT !== null,
+        primary: column.COLUMN_KEY === "PRI",
+      };
+    });
     if (!columns.length) throw new Error("The selected table was not found or has no columns.");
 
     const [indexRows] = await db.query<
@@ -337,7 +429,7 @@ function mongoValidatorColumns(validator: unknown): ColumnInfo[] {
       ? jsonSchema.required.filter((name): name is string => typeof name === "string")
       : [],
   );
-  const columns = Object.entries(jsonSchema.properties).map(([name, definition]) => {
+  const columns: ColumnInfo[] = Object.entries(jsonSchema.properties).map(([name, definition]) => {
     const rawType = isRecord(definition)
       ? definition.bsonType ?? definition.type
       : undefined;
@@ -357,6 +449,10 @@ function mongoValidatorColumns(validator: unknown): ColumnInfo[] {
     return {
       name,
       dataType,
+      enumValues:
+        isRecord(definition) && Array.isArray(definition.enum)
+          ? definition.enum
+          : undefined,
       nullable: !required.has(name),
       generated: name === "_id",
       primary: name === "_id",
@@ -407,8 +503,20 @@ async function analyzeMongo(
         primary: name === "_id",
       };
     });
+    const validatorColumns = mongoValidatorColumns(collectionInfo.options?.validator);
     if (!columns.length) {
-      columns = mongoValidatorColumns(collectionInfo.options?.validator);
+      columns = validatorColumns;
+    } else {
+      const enumValuesByColumn = new Map(
+        validatorColumns
+          .filter((column) => column.enumValues !== undefined)
+          .map((column) => [column.name, column.enumValues]),
+      );
+      columns = columns.map((column) =>
+        enumValuesByColumn.has(column.name)
+          ? { ...column, enumValues: enumValuesByColumn.get(column.name) }
+          : column,
+      );
     }
     const indexDescriptions = await db.collection(table.name).listIndexes().toArray();
     const indexes: IndexInfo[] = indexDescriptions.map((index) => ({

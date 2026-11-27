@@ -29,6 +29,8 @@ mutit calls the Hugging Face [Inference Providers chat-completions API](https://
 
 Free usage depends on Hugging Face and its selected inference provider's current quota and model availability; it is not guaranteed to be unlimited. The selected model receives your prompt, table schema, and up to 8 sample rows retrieved by keyword overlap (not vector embeddings). It generates up to 20 AI seed rows; local expansion draws text and category values from those AI seeds, while typed rules generate values such as numbers, dates, and booleans. This avoids fixed name/brand catalogs, but large jobs can repeat seed categories; it does not call the model once per output row. A generation request returns only a 10-row preview; the full dataset is generated in server-side batches after you confirm insertion.
 
+Explicit enum choices are included in the generation context and enforced for PostgreSQL enum types, MySQL `ENUM` columns, and MongoDB `$jsonSchema` enum validators. AI values outside those choices are replaced with allowed values. MongoDB collections without enum validators and Redis hashes do not expose enum constraints to mutit.
+
 ## Large inserts
 
 The UI and API accept up to 1,000,000 rows. After confirmation, mutit generates and sends rows in 5,000-row batches, keeping the full dataset out of the browser and reporting insert progress. PostgreSQL and MySQL batches are committed individually, and Redis batches use `MULTI/EXEC`; if a later batch fails, earlier batches remain inserted. The current implementation opens and closes a database connection for each batch, so network latency can add noticeable overhead.

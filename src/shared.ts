@@ -15,6 +15,7 @@ export interface TableRef {
 export interface ColumnInfo {
   name: string;
   dataType: string;
+  enumValues?: unknown[];
   nullable: boolean;
   generated: boolean;
   primary: boolean;
