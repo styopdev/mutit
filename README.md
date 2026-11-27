@@ -19,23 +19,35 @@ Open the Vite URL shown in the terminal (by default `http://127.0.0.1:5173`). Pa
 
 > Generate 1,000 realistic users with English names and unique email addresses.
 
-Generation works locally without an AI service. To use an OpenAI-compatible chat completions endpoint for up to 20 context-aware seed rows, configure these environment variables before starting the app:
+## Hugging Face AI generation
 
-```text
-OPENAI_API_KEY=your-key
-OPENAI_BASE_URL=https://api.openai.com/v1
-OPENAI_MODEL=gpt-4o-mini
-```
+mutit calls the Hugging Face [Inference Providers chat-completions API](https://huggingface.co/docs/inference-providers/en/tasks/chat-completion). Create a token with Inference Providers permission from [Hugging Face token settings](https://huggingface.co/settings/tokens/new?ownUserPermissions=inference.serverless.write&tokenType=fineGrained), then enter it in the UI. The default model is `Qwen/Qwen2.5-7B-Instruct`; you can edit the model ID in the UI or browse available models in the Hugging Face playground.
 
-The model receives the prompt, selected table's schema, and up to 8 sample rows retrieved from the table. Retrieval currently ranks sampled records by keyword overlap (not vector embeddings). The remaining rows are expanded locally so large row counts do not require a large model response. Do not enable a hosted model if the sample data is not appropriate to send to that provider.
+Free usage depends on Hugging Face and its selected inference provider's current quota and model availability; it is not guaranteed to be unlimited. The selected model receives your prompt, table schema, and up to 8 sample rows retrieved by keyword overlap (not vector embeddings). It generates up to 20 AI seed rows; mutit expands the remaining rows locally. A generation request returns only a 10-row preview; the full dataset is generated in server-side batches after you confirm insertion.
+
+## Large inserts
+
+The UI and API accept up to 1,000,000 rows. After confirmation, mutit generates and sends rows in 5,000-row batches, keeping the full dataset out of the browser and reporting insert progress. PostgreSQL and MySQL batches are committed individually; if a later batch fails, earlier batches remain inserted. The current implementation opens and closes a database connection for each batch, so network latency can add noticeable overhead.
+
+This is a supported batch size in the application, not a guarantee that every million-row job will succeed. Actual performance and success depend on the database, row size, indexes, constraints, available resources, and server limits:
+
+- PostgreSQL supports multi-row `INSERT`, and mutit caps query parameters at 50,000 (below PostgreSQL's documented 65,535 limit). PostgreSQL recommends `COPY` for faster large data loads; mutit does not use `COPY` yet.
+- MySQL supports multi-value `INSERT`, but each generated statement must fit the server and client `max_allowed_packet` limits. MySQL 8.4 documents a 64 MB default for the server; a fixed 5,000-row batch can exceed the limit when values are large.
+- MongoDB's Node.js driver batches `insertMany()` writes; the app sends 5,000 documents per call, below MongoDB's documented 100,000-document write-batch limit. Ordered inserts can partially succeed before an error, and the displayed count may not include documents inserted in the failing batch.
+
+Benchmark with the target database and table before relying on million-row jobs. The project has not yet been tested with a live million-row database insert.
 
 ## Safety and current scope
 
 - Database credentials are held only in the browser's in-memory form state and sent to the local API for each request; mutit does not save them.
+- The Hugging Face token is held in browser memory, sent to the local API, and forwarded to Hugging Face as an authorization header for generation; mutit does not save it. The prompt, schema, and selected sample rows are also sent to Hugging Face and its inference provider; do not use this with sensitive production data.
 - Connections are read for table discovery and analysis. Inserts happen only after preview and a separate confirmation.
 - The API binds to `127.0.0.1` by default. Keep it local and use database credentials with only the permissions you need.
+- Preview plans and insert-job state are kept in server memory for up to one hour. Restarting the server loses pending previews and job progress; it does not undo batches already inserted.
 - PostgreSQL and MySQL schemas come from database metadata. MongoDB fields and types are inferred from up to 20 existing documents, so an empty collection cannot yet be analyzed.
-- This is an early MVP: local generation uses schema-aware rules and sample values, not a trained model. Review generated data before inserting, especially for tables with unique or custom constraints.
+- This is an early MVP: a hosted model generates up to 20 seed rows and schema-aware rules expand them. Review generated data before inserting, especially for tables with unique or custom constraints.
+
+References: [PostgreSQL bulk-load guidance](https://www.postgresql.org/docs/current/populate.html), [PostgreSQL limits](https://www.postgresql.org/docs/current/limits.html), [MySQL insert optimization](https://docs.oracle.com/cd/E17952_01/mysql-8.4-en/insert-optimization.html), [MySQL packet limits](https://docs.oracle.com/cd/E17952_01/mysql-8.4-en/packet-too-large.html), [MongoDB `insertMany()`](https://www.mongodb.com/docs/manual/reference/method/db.collection.insertmany/).
 
 ## Build and run
 
