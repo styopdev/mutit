@@ -28,9 +28,12 @@ export interface IndexInfo {
   primary: boolean;
 }
 
+export type RedisKeyType = "hash" | "string" | "list" | "set" | "zset" | "stream";
+
 export interface TableAnalysis {
   table: TableRef;
   columns: ColumnInfo[];
   indexes: IndexInfo[];
   samples: Record<string, unknown>[];
+  redisType?: RedisKeyType;
 }

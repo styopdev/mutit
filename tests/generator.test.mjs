@@ -1,13 +1,20 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createGenerationPlan, generateRowsBatch } from "../src/generator.ts";
-import { parseMysqlEnumValues } from "../src/database.ts";
+import { buildRedisCommands, parseMysqlEnumValues } from "../src/database.ts";
 
-async function createPlan(analysis, provider, modelRows, count = 21) {
+async function createPlan(analysis, provider, modelRows, count = 21, redisType) {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => new Response(
     JSON.stringify({
-      choices: [{ message: { content: JSON.stringify({ rows: modelRows }) } }],
+      choices: [{
+        message: {
+          content: JSON.stringify({
+            ...(redisType ? { redisType } : {}),
+            rows: modelRows,
+          }),
+        },
+      }],
     }),
     { status: 200, headers: { "Content-Type": "application/json" } },
   );
@@ -25,7 +32,7 @@ async function createPlan(analysis, provider, modelRows, count = 21) {
   }
 }
 
-async function createEmptyTargetPlan(provider, modelRows) {
+async function createEmptyTargetPlan(provider, modelRows, redisType) {
   return createPlan(
     {
       table: { name: provider === "redis" ? "users:" : "users" },
@@ -35,6 +42,8 @@ async function createEmptyTargetPlan(provider, modelRows) {
     },
     provider,
     modelRows,
+    21,
+    redisType,
   );
 }
 
@@ -66,7 +75,7 @@ test("empty Redis prefix infers fields for hash generation", async () => {
     age: 20 + index,
     brand: index % 2 ? "Nexa Electronics" : "Asterion Motors",
   }));
-  const { plan, previewRows } = await createEmptyTargetPlan("redis", rows);
+  const { plan, previewRows } = await createEmptyTargetPlan("redis", rows, "hash");
 
   assert.equal(plan.schemaInferred, true);
   assert.deepEqual(plan.analysis.columns.map((column) => column.name), ["age", "brand", "name"]);
@@ -76,6 +85,18 @@ test("empty Redis prefix infers fields for hash generation", async () => {
   assert.deepEqual(Object.keys(generated).sort(), ["age", "brand", "name"]);
   assert.ok(["Nexa Electronics", "Asterion Motors"].includes(generated.brand));
   assert.notEqual(generated.name, "John Smith");
+});
+
+test("empty Redis prefix accepts the key type selected by the prompt", async () => {
+  const rows = Array.from({ length: 20 }, (_, index) => ({
+    values: [`item-${index + 1}`, `item-${index + 2}`],
+  }));
+  const { plan, previewRows } = await createEmptyTargetPlan("redis", rows, "list");
+
+  assert.equal(plan.analysis.redisType, "list");
+  assert.deepEqual(plan.analysis.columns.map((column) => column.name), ["values"]);
+  assert.ok(Array.isArray(previewRows[0].values));
+  assert.ok(Array.isArray(generateRowsBatch(plan, 20, 1)[0].values));
 });
 
 test("local expansion advances numeric IDs and uses AI seed values for Redis strings", async () => {
@@ -89,6 +110,7 @@ test("local expansion advances numeric IDs and uses AI seed values for Redis str
   const { plan } = await createPlan(
     {
       table: { name: "users:" },
+      redisType: "hash",
       columns: [
         { name: "id", dataType: "integer", nullable: false, generated: false, primary: true },
         { name: "age", dataType: "integer", nullable: false, generated: false, primary: false },
@@ -171,4 +193,29 @@ test("MySQL enum metadata parser handles escaped quotes and commas", () => {
   );
   assert.equal(parseMysqlEnumValues("varchar(20)"), undefined);
   assert.equal(parseMysqlEnumValues("enum('unfinished') trailing"), undefined);
+});
+
+test("Redis key types map to valid native write commands", () => {
+  assert.deepEqual(buildRedisCommands("p:1", { value: "text" }, "string"), [
+    ["SET", "p:1", "text"],
+  ]);
+  assert.deepEqual(buildRedisCommands("p:2", { name: "Ada", age: 30 }, "hash"), [
+    ["HSET", "p:2", "name", "Ada", "age", "30"],
+  ]);
+  assert.deepEqual(buildRedisCommands("p:3", { values: ["a", 2] }, "list"), [
+    ["RPUSH", "p:3", "a", "2"],
+  ]);
+  assert.deepEqual(buildRedisCommands("p:4", { values: ["a", "b"] }, "set"), [
+    ["SADD", "p:4", "a", "b"],
+  ]);
+  assert.deepEqual(buildRedisCommands("p:5", {
+    entries: [{ member: "a", score: 1.5 }],
+  }, "zset"), [["ZADD", "p:5", "1.5", "a"]]);
+  assert.deepEqual(buildRedisCommands("p:6", {
+    entries: [{ action: "opened" }, { action: "closed" }],
+  }, "stream"), [
+    ["XADD", "p:6", "*", "action", "opened"],
+    ["XADD", "p:6", "*", "action", "closed"],
+  ]);
+  assert.throws(() => buildRedisCommands("p:7", { values: [] }, "list"), /non-empty/);
 });

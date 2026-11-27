@@ -8,6 +8,7 @@ import type {
   ConnectionConfig,
   IndexInfo,
   Provider,
+  RedisKeyType,
   TableAnalysis,
   TableRef,
 } from "./shared.ts";
@@ -93,7 +94,7 @@ function parseMongoDatabase(connection: ConnectionConfig): string {
 
 function redisKeyPrefix(connection: ConnectionConfig): string {
   const prefix = connection.keyPrefix?.trim();
-  if (!prefix) throw new Error("Enter a Redis hash key prefix.");
+  if (!prefix) throw new Error("Enter a Redis key prefix.");
   if (prefix.length > 256) throw new Error("The Redis key prefix is too long.");
   return prefix;
 }
@@ -537,6 +538,73 @@ function escapeRedisGlob(value: string): string {
   )).join("");
 }
 
+function isRedisKeyType(value: string): value is RedisKeyType {
+  return ["hash", "string", "list", "set", "zset", "stream"].includes(value);
+}
+
+async function readRedisSample(
+  client: Awaited<ReturnType<typeof openRedis>>,
+  key: string,
+  type: RedisKeyType,
+): Promise<Record<string, unknown> | undefined> {
+  if (type === "hash") {
+    const values = await client.hGetAll(key);
+    return Object.keys(values).length ? values : undefined;
+  }
+  if (type === "string") {
+    const value = await client.get(key);
+    return value === null ? undefined : { value };
+  }
+  if (type === "list") {
+    const values = await client.sendCommand(["LRANGE", key, "0", String(sampleLimit - 1)]);
+    return Array.isArray(values) && values.length ? { values } : undefined;
+  }
+  if (type === "set") {
+    const values = await client.sendCommand(["SRANDMEMBER", key, String(sampleLimit)]);
+    return Array.isArray(values) && values.length ? { values } : undefined;
+  }
+  if (type === "zset") {
+    const values = await client.sendCommand([
+      "ZREVRANGE",
+      key,
+      "0",
+      String(sampleLimit - 1),
+      "WITHSCORES",
+    ]);
+    if (!Array.isArray(values) || !values.length) return undefined;
+    const entries = [];
+    for (let index = 0; index + 1 < values.length; index += 2) {
+      const score = Number(values[index + 1]);
+      if (typeof values[index] === "string" && Number.isFinite(score)) {
+        entries.push({ member: values[index], score });
+      }
+    }
+    return entries.length ? { entries } : undefined;
+  }
+
+  const values = await client.sendCommand([
+    "XREVRANGE",
+    key,
+    "+",
+    "-",
+    "COUNT",
+    String(sampleLimit),
+  ]);
+  if (!Array.isArray(values) || !values.length) return undefined;
+  const entries = values.flatMap((entry) => {
+    if (!Array.isArray(entry) || !Array.isArray(entry[1])) return [];
+    const fields = entry[1];
+    const record: Record<string, string> = {};
+    for (let index = 0; index + 1 < fields.length; index += 2) {
+      const field = fields[index];
+      const value = fields[index + 1];
+      if (typeof field === "string" && typeof value === "string") record[field] = value;
+    }
+    return Object.keys(record).length ? [record] : [];
+  });
+  return entries.length ? { entries } : undefined;
+}
+
 function inferRedisType(values: string[]): string {
   if (values.every((value) => /^[-+]?\d+$/.test(value))) return "integer";
   if (values.every((value) => value !== "" && Number.isFinite(Number(value)))) return "number";
@@ -560,7 +628,7 @@ async function analyzeRedis(
 
   const client = await openRedis(connection);
   try {
-    const samples: Record<string, string>[] = [];
+    const sampledKeys: Array<{ type: RedisKeyType; sample: Record<string, unknown> }> = [];
     const seenKeys = new Set<string>();
     let pagesScanned = 0;
     for await (const keys of client.scanIterator({
@@ -571,27 +639,54 @@ async function analyzeRedis(
       for (const key of keys) {
         if (seenKeys.has(key)) continue;
         seenKeys.add(key);
-        if (await client.type(key) !== "hash") continue;
-        const row = await client.hGetAll(key);
-        if (Object.keys(row).length) samples.push(row);
-        if (samples.length >= sampleLimit) break;
+        const keyType = await client.type(key);
+        if (!isRedisKeyType(keyType)) continue;
+        const sample = await readRedisSample(client, key, keyType);
+        if (sample) sampledKeys.push({ type: keyType, sample });
+        if (sampledKeys.length >= sampleLimit) break;
       }
-      if (samples.length >= sampleLimit || pagesScanned >= 100) break;
+      if (sampledKeys.length >= sampleLimit || pagesScanned >= 100) break;
     }
-    const fieldNames = [...new Set(samples.flatMap((sample) => Object.keys(sample)))].sort();
-    const columns: ColumnInfo[] = fieldNames.map((name) => {
-      const values = samples.flatMap((sample) => (
-        typeof sample[name] === "string" ? [sample[name]] : []
-      ));
-      return {
-        name,
-        dataType: inferRedisType(values),
-        nullable: values.length < samples.length,
+    const typeCounts = new Map<RedisKeyType, number>();
+    for (const { type } of sampledKeys) typeCounts.set(type, (typeCounts.get(type) ?? 0) + 1);
+    const typePriority: RedisKeyType[] = ["hash", "string", "list", "set", "zset", "stream"];
+    const redisType = [...typeCounts.entries()]
+      .sort((left, right) =>
+        right[1] - left[1] || typePriority.indexOf(left[0]) - typePriority.indexOf(right[0]),
+      )[0]?.[0];
+    const samples = redisType
+      ? sampledKeys.filter((item) => item.type === redisType).map((item) => item.sample)
+      : [];
+    let columns: ColumnInfo[];
+    if (!redisType || !samples.length) {
+      columns = [];
+    } else if (redisType === "hash") {
+      const fieldNames = [...new Set(samples.flatMap((sample) => Object.keys(sample)))].sort();
+      columns = fieldNames.map((name) => {
+        const values = samples.flatMap((sample) => (
+          typeof sample[name] === "string" ? [sample[name] as string] : []
+        ));
+        return {
+          name,
+          dataType: inferRedisType(values),
+          nullable: values.length < samples.length,
+          generated: false,
+          primary: false,
+        };
+      });
+    } else {
+      const columnName = redisType === "string" ? "value" : redisType === "stream" || redisType === "zset"
+        ? "entries"
+        : "values";
+      columns = [{
+        name: columnName,
+        dataType: redisType === "string" ? "string" : "array",
+        nullable: false,
         generated: false,
         primary: false,
-      };
-    });
-    return { table, columns, indexes: [], samples };
+      }];
+    }
+    return { table, columns, indexes: [], samples, redisType };
   } finally {
     await client.close();
   }
@@ -736,10 +831,73 @@ function serializeRedisValue(value: unknown): string {
   return serialized;
 }
 
+function requiredRedisArray(
+  row: Record<string, unknown>,
+  column: string,
+  redisType: RedisKeyType,
+): unknown[] {
+  const value = row[column];
+  if (!Array.isArray(value) || !value.length) {
+    throw new Error(`Redis ${redisType} rows require a non-empty "${column}" array.`);
+  }
+  return value;
+}
+
+export function buildRedisCommands(
+  key: string,
+  row: Record<string, unknown>,
+  redisType: RedisKeyType,
+): string[][] {
+  if (redisType === "hash") {
+    const values = Object.entries(row).flatMap(([field, value]) => [
+      field,
+      serializeRedisValue(value),
+    ]);
+    if (!values.length) throw new Error("Redis hash rows must contain at least one field.");
+    return [["HSET", key, ...values]];
+  }
+  if (redisType === "string") return [["SET", key, serializeRedisValue(row.value)]];
+  if (redisType === "list" || redisType === "set") {
+    const values = requiredRedisArray(row, "values", redisType).map(serializeRedisValue);
+    return [[redisType === "list" ? "RPUSH" : "SADD", key, ...values]];
+  }
+  if (redisType === "zset") {
+    const entries = requiredRedisArray(row, "entries", redisType);
+    const values = entries.flatMap((entry) => {
+      if (
+        !isRecord(entry) ||
+        typeof entry.member !== "string" ||
+        typeof entry.score !== "number" ||
+        !Number.isFinite(entry.score)
+      ) {
+        throw new Error("Redis sorted-set entries require string members and finite numeric scores.");
+      }
+      return [String(entry.score), entry.member];
+    });
+    return [["ZADD", key, ...values]];
+  }
+
+  const entries = requiredRedisArray(row, "entries", redisType);
+  return entries.map((entry) => {
+    if (!isRecord(entry)) {
+      throw new Error("Redis stream entries must be objects with at least one field.");
+    }
+    const fields = Object.entries(entry).flatMap(([field, value]) => [
+      field,
+      serializeRedisValue(value),
+    ]);
+    if (!fields.length) {
+      throw new Error("Redis stream entries must be objects with at least one field.");
+    }
+    return ["XADD", key, "*", ...fields];
+  });
+}
+
 async function insertRedis(
   connection: ConnectionConfig,
   table: TableRef,
   rows: Record<string, unknown>[],
+  redisType: RedisKeyType,
 ): Promise<void> {
   const prefix = redisKeyPrefix(connection);
   if (table.name !== prefix) throw new Error("The selected Redis key prefix has changed.");
@@ -748,10 +906,10 @@ async function insertRedis(
   try {
     const transaction = client.multi();
     for (const row of rows) {
-      const values = Object.fromEntries(
-        Object.entries(row).map(([field, value]) => [field, serializeRedisValue(value)]),
-      );
-      transaction.hSet(`${prefix}${randomUUID()}`, values);
+      const key = `${prefix}${randomUUID()}`;
+      for (const command of buildRedisCommands(key, row, redisType)) {
+        transaction.addCommand(command);
+      }
     }
     await transaction.exec();
   } finally {
@@ -764,6 +922,7 @@ export async function insertRowsBatch(
   table: TableRef,
   columns: ColumnInfo[],
   rows: Record<string, unknown>[],
+  redisType?: RedisKeyType,
 ): Promise<number> {
   if (!rows.length) throw new Error("There are no generated rows to insert.");
   if (rows.length > 10_000) throw new Error("An insert batch is limited to 10,000 rows.");
@@ -774,7 +933,8 @@ export async function insertRowsBatch(
   } else if (connection.provider === "mysql") {
     await insertMysql(connection, table, columns, normalized);
   } else if (connection.provider === "redis") {
-    await insertRedis(connection, table, normalized);
+    if (!redisType) throw new Error("The generated Redis key type is missing.");
+    await insertRedis(connection, table, normalized, redisType);
   } else {
     await insertMongo(connection, table, normalized);
   }

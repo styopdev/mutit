@@ -45,7 +45,7 @@ function parseConnection(value: unknown): ConnectionConfig {
     throw new RequestError("The Redis key prefix is too long.");
   }
   if (input.provider === "redis" && !input.keyPrefix?.trim()) {
-    throw new RequestError("Enter a Redis hash key prefix.");
+    throw new RequestError("Enter a Redis key prefix.");
   }
   return {
     provider: input.provider,
@@ -62,7 +62,7 @@ function parseConnection(value: unknown): ConnectionConfig {
 function parseTable(value: unknown): TableRef {
   const input = objectValue(value, "Table");
   if (typeof input.name !== "string" || !input.name.trim()) {
-    throw new RequestError("Choose a table, collection, or Redis hash key prefix.");
+    throw new RequestError("Choose a table, collection, or Redis key prefix.");
   }
   if (input.schema !== undefined && typeof input.schema !== "string") {
     throw new RequestError("Table schema must be a string.");
@@ -146,6 +146,7 @@ async function runInsertJob(
         generation.analysis.table,
         generation.analysis.columns,
         rows,
+        generation.analysis.redisType,
       );
       job.updatedAt = Date.now();
     }

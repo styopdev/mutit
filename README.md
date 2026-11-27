@@ -4,7 +4,7 @@ Prompt-driven mock data generation for PostgreSQL, MySQL, MongoDB, and Redis.
 
 <img width="374" alt="image" src="https://github.com/user-attachments/assets/236dbe82-25da-4440-a17e-5fc802195af4" />
 
-Connect to a database, select a table, collection, or Redis hash-key prefix, and describe the data you need. mutit inspects the schema and a small sample of existing records, generates mock rows, and lets you preview them before explicitly inserting them.
+Connect to a database, select a table or collection, or enter a Redis key prefix, and describe the data you need. mutit inspects the schema and a small sample of existing records, generates mock rows, and lets you preview them before explicitly inserting them.
 
 Table analysis reports index names, indexed columns, and unique/primary status for PostgreSQL, MySQL, and MongoDB. Requests of 100,000 rows or more show an index-maintenance warning when indexes are present. Indexes are never disabled or modified; unique indexes can still reject generated duplicates.
 
@@ -19,7 +19,7 @@ npm install
 npm run dev
 ```
 
-Open the Vite URL shown in the terminal (by default `http://127.0.0.1:5173`). Paste a database connection URI, connect, select a table or collection (or enter a Redis hash-key prefix), analyze it, and enter a prompt. For example:
+Open the Vite URL shown in the terminal (by default `http://127.0.0.1:5173`). Paste a database connection URI, connect, select a table or collection (or enter a Redis key prefix), analyze it, and enter a prompt. For example:
 
 > Generate 1,000 realistic users with English names and unique email addresses.
 
@@ -29,7 +29,7 @@ mutit calls the Hugging Face [Inference Providers chat-completions API](https://
 
 Free usage depends on Hugging Face and its selected inference provider's current quota and model availability; it is not guaranteed to be unlimited. The selected model receives your prompt, table schema, and up to 8 sample rows retrieved by keyword overlap (not vector embeddings). It generates up to 20 AI seed rows; local expansion draws text and category values from those AI seeds, while typed rules generate values such as numbers, dates, and booleans. This avoids fixed name/brand catalogs, but large jobs can repeat seed categories; it does not call the model once per output row. A generation request returns only a 10-row preview; the full dataset is generated in server-side batches after you confirm insertion.
 
-Explicit enum choices are included in the generation context and enforced for PostgreSQL enum types, MySQL `ENUM` columns, and MongoDB `$jsonSchema` enum validators. AI values outside those choices are replaced with allowed values. MongoDB collections without enum validators and Redis hashes do not expose enum constraints to mutit.
+Explicit enum choices are included in the generation context and enforced for PostgreSQL enum types, MySQL `ENUM` columns, and MongoDB `$jsonSchema` enum validators. AI values outside those choices are replaced with allowed values. MongoDB collections without enum validators and Redis targets do not expose enum constraints to mutit.
 
 ## Large inserts
 
@@ -40,7 +40,7 @@ This is a supported batch size in the application, not a guarantee that every mi
 - PostgreSQL supports multi-row `INSERT`, and mutit caps query parameters at 50,000 (below PostgreSQL's documented 65,535 limit). PostgreSQL recommends `COPY` for faster large data loads; mutit does not use `COPY` yet.
 - MySQL supports multi-value `INSERT`, but each generated statement must fit the server and client `max_allowed_packet` limits. MySQL 8.4 documents a 64 MB default for the server; a fixed 5,000-row batch can exceed the limit when values are large.
 - MongoDB's Node.js driver batches `insertMany()` writes; the app sends 5,000 documents per call, below MongoDB's documented 100,000-document write-batch limit. Ordered inserts can partially succeed before an error, and the displayed count may not include documents inserted in the failing batch.
-- Redis stores each generated row as a hash under the configured prefix plus a UUID. Values are stored as strings (objects and arrays as JSON); Redis has no relational indexes to maintain. Each analysis scans at most 100 `SCAN` pages to find up to 20 existing hashes; if none are found, the prompt and AI seed rows define the fields. Use a narrow prefix. Redis Cluster is not supported yet.
+- Redis supports native strings, hashes, lists, sets, sorted sets, and streams. Analysis samples up to 20 supported keys under the prefix and selects the most common sampled type; new keys use that type. If none are found, the prompt and AI choose a type and data shape. Hash scalar values are stored as strings (nested values as JSON); list and set members, sorted-set members, and stream fields are likewise serialized to strings. Each analysis scans at most 100 `SCAN` pages. Unsupported Redis module types are skipped, and Redis Cluster is not supported yet.
 - Redis `MULTI/EXEC` executes each 5,000-row batch as a transaction, but a failed command or lost connection can leave the outcome of that batch uncertain; verify Redis before retrying.
 
 Benchmark with the target database and table before relying on million-row jobs. The project has not yet been tested with a live million-row database insert.

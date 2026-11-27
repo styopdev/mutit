@@ -311,7 +311,7 @@ export default function App() {
         <section className="hero">
           <div className="eyebrow"><span className="eyebrow-line" /> YOUR DATABASE, WITH A LITTLE MAKE-BELIEVE</div>
           <h1>Good data for the<br /><em>what ifs.</em></h1>
-          <p>Give mutit a table or Redis hash prefix and a prompt. Get believable, schema-aware mock data back — ready when you are.</p>
+          <p>Give mutit a table or Redis key prefix and a prompt. Get believable, schema-aware mock data back — ready when you are.</p>
         </section>
 
         <div className="workspace">
@@ -376,7 +376,7 @@ export default function App() {
             )}
             {provider === "redis" && (
               <>
-                <label className="field-label optional-label" htmlFor="redis-prefix">Hash key prefix</label>
+                <label className="field-label optional-label" htmlFor="redis-prefix">Redis key prefix</label>
                 <input
                   id="redis-prefix"
                   className="text-input"
@@ -393,7 +393,7 @@ export default function App() {
                   }}
                 />
                 <p className="prefix-hint">
-                  mutit scans for existing hashes starting with this prefix. New rows become hashes named with this prefix and a UUID.
+                  mutit samples supported keys and follows the most common sampled type. If none are found, the prompt and AI choose a type.
                 </p>
               </>
             )}
@@ -411,7 +411,7 @@ export default function App() {
             {tables.length > 0 && (
               <div className="table-picker">
                 <label className="field-label" htmlFor="table-select">
-                  {provider === "redis" ? "Hash key prefix" : "Choose a table"}
+                  {provider === "redis" ? "Redis key prefix" : "Choose a table"}
                 </label>
                 <select
                   id="table-select"
@@ -454,14 +454,17 @@ export default function App() {
                 <div className="analysis-icon"><Icon name="layers" size={17} /></div>
                 <div className="analysis-copy">
                   <strong>{tableLabel(analysis.table)}</strong>
-                  <span>{analysis.columns.length} columns <i>·</i> {analysis.samples.length} sample rows examined</span>
+                  <span>
+                    {analysis.redisType ? `Redis ${analysis.redisType} · ` : ""}
+                    {analysis.columns.length} columns <i>·</i> {analysis.samples.length} sample rows examined
+                  </span>
                 </div>
                 <span className="ready-chip"><Icon name="check" size={13} /> Ready</span>
               </div>
             ) : (
               <div className="empty-analysis">
                 <Icon name="database" size={20} />
-                <span>Connect and analyze a table, collection, or Redis hash prefix to get started.</span>
+                <span>Connect and analyze a table, collection, or Redis key prefix to get started.</span>
               </div>
             )}
             {analysis && analysis.columns.length === 0 && (
