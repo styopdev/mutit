@@ -1,0 +1,26 @@
+export type Provider = "postgres" | "mysql" | "mongodb";
+
+export interface ConnectionConfig {
+  provider: Provider;
+  uri: string;
+  database?: string;
+}
+
+export interface TableRef {
+  name: string;
+  schema?: string;
+}
+
+export interface ColumnInfo {
+  name: string;
+  dataType: string;
+  nullable: boolean;
+  generated: boolean;
+  primary: boolean;
+}
+
+export interface TableAnalysis {
+  table: TableRef;
+  columns: ColumnInfo[];
+  samples: Record<string, unknown>[];
+}

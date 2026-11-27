@@ -1,0 +1,399 @@
+import { MongoClient, type Db, type Document } from "mongodb";
+import mysql, { type RowDataPacket } from "mysql2/promise";
+import { Client } from "pg";
+import type {
+  ColumnInfo,
+  ConnectionConfig,
+  Provider,
+  TableAnalysis,
+  TableRef,
+} from "./shared.ts";
+
+const sampleLimit = 20;
+
+function quotePostgres(identifier: string): string {
+  return `"${identifier.replaceAll('"', '""')}"`;
+}
+
+function quoteMysql(identifier: string): string {
+  return `\`${identifier.replaceAll("`", "``")}\``;
+}
+
+function parseMongoDatabase(connection: ConnectionConfig): string {
+  if (connection.database?.trim()) return connection.database.trim();
+  const database = new URL(connection.uri).pathname.replace(/^\/+/, "").split("/")[0];
+  if (!database) {
+    throw new Error("Enter a MongoDB database name or include it in the connection URI.");
+  }
+  return decodeURIComponent(database);
+}
+
+function validateConnection(connection: ConnectionConfig): void {
+  if (!connection.uri.trim()) throw new Error("Enter a database connection URI.");
+  if (!["postgres", "mysql", "mongodb"].includes(connection.provider)) {
+    throw new Error("Choose PostgreSQL, MySQL, or MongoDB.");
+  }
+}
+
+async function openPostgres(connection: ConnectionConfig): Promise<Client> {
+  const client = new Client({
+    connectionString: connection.uri,
+    connectionTimeoutMillis: 10_000,
+    query_timeout: 15_000,
+    statement_timeout: 15_000,
+  });
+  await client.connect();
+  return client;
+}
+
+async function openMysql(connection: ConnectionConfig) {
+  return mysql.createConnection(connection.uri);
+}
+
+async function openMongo(connection: ConnectionConfig): Promise<{ client: MongoClient; db: Db }> {
+  const client = new MongoClient(connection.uri, { serverSelectionTimeoutMS: 10_000 });
+  await client.connect();
+  return { client, db: client.db(parseMongoDatabase(connection)) };
+}
+
+export async function listTables(connection: ConnectionConfig): Promise<TableRef[]> {
+  validateConnection(connection);
+
+  if (connection.provider === "postgres") {
+    const client = await openPostgres(connection);
+    try {
+      const result = await client.query<{ table_schema: string; table_name: string }>(
+        `SELECT table_schema, table_name
+         FROM information_schema.tables
+         WHERE table_type = 'BASE TABLE'
+           AND table_schema NOT IN ('pg_catalog', 'information_schema')
+         ORDER BY table_schema, table_name`,
+      );
+      return result.rows.map((row) => ({ name: row.table_name, schema: row.table_schema }));
+    } finally {
+      await client.end();
+    }
+  }
+
+  if (connection.provider === "mysql") {
+    const db = await openMysql(connection);
+    try {
+      const [rows] = await db.query<
+        Array<RowDataPacket & { TABLE_SCHEMA: string; TABLE_NAME: string }>
+      >(
+        `SELECT TABLE_SCHEMA, TABLE_NAME
+         FROM information_schema.tables
+         WHERE TABLE_TYPE = 'BASE TABLE'
+           AND TABLE_SCHEMA = COALESCE(DATABASE(), ?)
+         ORDER BY TABLE_NAME`,
+        [connection.database || null],
+      );
+      return rows.map((row) => ({ name: row.TABLE_NAME, schema: row.TABLE_SCHEMA }));
+    } finally {
+      await db.end();
+    }
+  }
+
+  const { client, db } = await openMongo(connection);
+  try {
+    const collections = await db.listCollections({}, { nameOnly: true }).toArray();
+    return collections.map((collection) => ({ name: collection.name }));
+  } finally {
+    await client.close();
+  }
+}
+
+function sameTable(left: TableRef, right: TableRef): boolean {
+  return left.name === right.name && left.schema === right.schema;
+}
+
+async function analyzePostgres(
+  connection: ConnectionConfig,
+  table: TableRef,
+): Promise<TableAnalysis> {
+  const client = await openPostgres(connection);
+  try {
+    const schema = table.schema ?? "public";
+    const columnResult = await client.query<{
+      column_name: string;
+      data_type: string;
+      is_nullable: string;
+      column_default: string | null;
+      is_identity: string;
+    }>(
+      `SELECT column_name, data_type, is_nullable, column_default, is_identity
+       FROM information_schema.columns
+       WHERE table_schema = $1 AND table_name = $2
+       ORDER BY ordinal_position`,
+      [schema, table.name],
+    );
+    const primaryResult = await client.query<{ column_name: string }>(
+      `SELECT kcu.column_name
+       FROM information_schema.table_constraints tc
+       JOIN information_schema.key_column_usage kcu
+         ON tc.constraint_name = kcu.constraint_name
+        AND tc.table_schema = kcu.table_schema
+       WHERE tc.constraint_type = 'PRIMARY KEY'
+         AND tc.table_schema = $1 AND tc.table_name = $2`,
+      [schema, table.name],
+    );
+    const primaryColumns = new Set(primaryResult.rows.map((row) => row.column_name));
+    const columns: ColumnInfo[] = columnResult.rows.map((column) => ({
+      name: column.column_name,
+      dataType: column.data_type,
+      nullable: column.is_nullable === "YES",
+      generated: column.is_identity === "YES" || column.column_default !== null,
+      primary: primaryColumns.has(column.column_name),
+    }));
+    if (!columns.length) throw new Error("The selected table was not found or has no columns.");
+
+    const rows = await client.query(
+      `SELECT * FROM ${quotePostgres(schema)}.${quotePostgres(table.name)} LIMIT ${sampleLimit}`,
+    );
+    return { table, columns, samples: rows.rows as Record<string, unknown>[] };
+  } finally {
+    await client.end();
+  }
+}
+
+async function analyzeMysql(
+  connection: ConnectionConfig,
+  table: TableRef,
+): Promise<TableAnalysis> {
+  const db = await openMysql(connection);
+  try {
+    const [columnRows] = await db.query<
+      Array<
+        RowDataPacket & {
+        COLUMN_NAME: string;
+        DATA_TYPE: string;
+        IS_NULLABLE: string;
+        COLUMN_DEFAULT: unknown;
+        EXTRA: string;
+        COLUMN_KEY: string;
+        }
+      >
+    >(
+      `SELECT COLUMN_NAME, DATA_TYPE, IS_NULLABLE, COLUMN_DEFAULT, EXTRA, COLUMN_KEY
+       FROM information_schema.columns
+       WHERE TABLE_SCHEMA = COALESCE(?, DATABASE()) AND TABLE_NAME = ?
+       ORDER BY ORDINAL_POSITION`,
+      [table.schema ?? connection.database ?? null, table.name],
+    );
+    const columns: ColumnInfo[] = columnRows.map((column) => ({
+      name: column.COLUMN_NAME,
+      dataType: column.DATA_TYPE,
+      nullable: column.IS_NULLABLE === "YES",
+      generated:
+        column.EXTRA.toLowerCase().includes("auto_increment") ||
+        column.COLUMN_DEFAULT !== null,
+      primary: column.COLUMN_KEY === "PRI",
+    }));
+    if (!columns.length) throw new Error("The selected table was not found or has no columns.");
+
+    const qualifiedTable = table.schema
+      ? `${quoteMysql(table.schema)}.${quoteMysql(table.name)}`
+      : quoteMysql(table.name);
+    const [samples] = await db.query(`SELECT * FROM ${qualifiedTable} LIMIT ${sampleLimit}`);
+    return { table, columns, samples: samples as Record<string, unknown>[] };
+  } finally {
+    await db.end();
+  }
+}
+
+function inferMongoType(value: unknown): string {
+  if (value === null || value === undefined) return "unknown";
+  if (Array.isArray(value)) return "array";
+  if (value instanceof Date) return "date";
+  if (typeof value === "number") return Number.isInteger(value) ? "integer" : "number";
+  if (typeof value === "boolean") return "boolean";
+  if (typeof value === "object") return "object";
+  return "string";
+}
+
+async function analyzeMongo(
+  connection: ConnectionConfig,
+  table: TableRef,
+): Promise<TableAnalysis> {
+  const { client, db } = await openMongo(connection);
+  try {
+    const documents = await db
+      .collection<Document>(table.name)
+      .find({})
+      .limit(sampleLimit)
+      .toArray();
+    const samples = documents.map(
+      (document) => JSON.parse(JSON.stringify(document)) as Record<string, unknown>,
+    );
+    const fieldNames = [...new Set(samples.flatMap((sample) => Object.keys(sample)))];
+    const columns: ColumnInfo[] = fieldNames.map((name) => {
+      const values = samples.map((sample) => sample[name]).filter((value) => value != null);
+      return {
+        name,
+        dataType: values.length ? inferMongoType(values[0]) : "unknown",
+        nullable: true,
+        generated: name === "_id",
+        primary: name === "_id",
+      };
+    });
+    if (!columns.length) {
+      throw new Error("This collection has no sample documents to infer a schema from.");
+    }
+    return { table, columns, samples };
+  } finally {
+    await client.close();
+  }
+}
+
+export async function analyzeTable(
+  connection: ConnectionConfig,
+  table: TableRef,
+): Promise<TableAnalysis> {
+  validateConnection(connection);
+  const tables = await listTables(connection);
+  if (!tables.some((available) => sameTable(available, table))) {
+    throw new Error("The selected table is not available in this database.");
+  }
+
+  if (connection.provider === "postgres") return analyzePostgres(connection, table);
+  if (connection.provider === "mysql") return analyzeMysql(connection, table);
+  return analyzeMongo(connection, table);
+}
+
+function normalizeRows(
+  rows: Record<string, unknown>[],
+  columns: ColumnInfo[],
+): Record<string, unknown>[] {
+  const insertable = columns.filter((column) => !column.generated);
+  return rows.map((row, index) => {
+    const normalized: Record<string, unknown> = {};
+    for (const column of insertable) {
+      if (Object.hasOwn(row, column.name)) {
+        normalized[column.name] = row[column.name];
+      } else if (!column.nullable) {
+        throw new Error(`Generated row ${index + 1} is missing required column "${column.name}".`);
+      }
+    }
+    return normalized;
+  });
+}
+
+async function insertPostgres(
+  connection: ConnectionConfig,
+  table: TableRef,
+  columns: ColumnInfo[],
+  rows: Record<string, unknown>[],
+): Promise<void> {
+  const client = await openPostgres(connection);
+  const schema = quotePostgres(table.schema ?? "public");
+  const name = quotePostgres(table.name);
+  const insertable = columns.filter((column) => !column.generated);
+  const qualified = `${schema}.${name}`;
+  try {
+    await client.query("BEGIN");
+    const batchSize = Math.max(1, Math.floor(50_000 / Math.max(1, insertable.length)));
+    for (let offset = 0; offset < rows.length; offset += batchSize) {
+      const batch = rows.slice(offset, offset + batchSize);
+      if (!insertable.length) {
+        for (const _row of batch) await client.query(`INSERT INTO ${qualified} DEFAULT VALUES`);
+        continue;
+      }
+      const values: unknown[] = [];
+      const tuples = batch.map((row) => {
+        const tuple = insertable.map((column) => {
+          values.push(row[column.name] ?? null);
+          return `$${values.length}`;
+        });
+        return `(${tuple.join(", ")})`;
+      });
+      await client.query(
+        `INSERT INTO ${qualified} (${insertable.map((column) => quotePostgres(column.name)).join(", ")})
+         VALUES ${tuples.join(", ")}`,
+        values,
+      );
+    }
+    await client.query("COMMIT");
+  } catch (error) {
+    await client.query("ROLLBACK");
+    throw error;
+  } finally {
+    await client.end();
+  }
+}
+
+async function insertMysql(
+  connection: ConnectionConfig,
+  table: TableRef,
+  columns: ColumnInfo[],
+  rows: Record<string, unknown>[],
+): Promise<void> {
+  const db = await openMysql(connection);
+  const qualified = table.schema
+    ? `${quoteMysql(table.schema)}.${quoteMysql(table.name)}`
+    : quoteMysql(table.name);
+  const insertable = columns.filter((column) => !column.generated);
+  let transactionStarted = false;
+  try {
+    await db.beginTransaction();
+    transactionStarted = true;
+    const batchSize = Math.max(1, Math.floor(50_000 / Math.max(1, insertable.length)));
+    for (let offset = 0; offset < rows.length; offset += batchSize) {
+      const batch = rows.slice(offset, offset + batchSize);
+      if (!insertable.length) {
+        for (const _row of batch) await db.query(`INSERT INTO ${qualified} () VALUES ()`);
+        continue;
+      }
+      const values = batch.flatMap((row) => insertable.map((column) => row[column.name] ?? null));
+      const tuple = `(${insertable.map(() => "?").join(", ")})`;
+      await db.query(
+        `INSERT INTO ${qualified} (${insertable.map((column) => quoteMysql(column.name)).join(", ")})
+         VALUES ${batch.map(() => tuple).join(", ")}`,
+        values,
+      );
+    }
+    await db.commit();
+    transactionStarted = false;
+  } catch (error) {
+    if (transactionStarted) await db.rollback();
+    throw error;
+  } finally {
+    await db.end();
+  }
+}
+
+async function insertMongo(
+  connection: ConnectionConfig,
+  table: TableRef,
+  rows: Record<string, unknown>[],
+): Promise<void> {
+  const { client, db } = await openMongo(connection);
+  try {
+    await db.collection(table.name).insertMany(rows);
+  } finally {
+    await client.close();
+  }
+}
+
+export async function insertRows(
+  connection: ConnectionConfig,
+  table: TableRef,
+  rows: Record<string, unknown>[],
+): Promise<number> {
+  if (!rows.length) throw new Error("There are no generated rows to insert.");
+  if (rows.length > 10_000) throw new Error("A single insert is limited to 10,000 rows.");
+  const analysis = await analyzeTable(connection, table);
+  const normalized = normalizeRows(rows, analysis.columns);
+
+  if (connection.provider === "postgres") {
+    await insertPostgres(connection, table, analysis.columns, normalized);
+  } else if (connection.provider === "mysql") {
+    await insertMysql(connection, table, analysis.columns, normalized);
+  } else {
+    await insertMongo(connection, table, normalized);
+  }
+  return normalized.length;
+}
+
+export function isProvider(value: unknown): value is Provider {
+  return value === "postgres" || value === "mysql" || value === "mongodb";
+}
