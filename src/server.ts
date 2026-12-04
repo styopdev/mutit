@@ -109,16 +109,16 @@ const generations = new Map<string, StoredGeneration>();
 const insertJobs = new Map<string, InsertJob>();
 let validatingInsertJobs = 0;
 
-function getLlmConfig(): LlmConfig {
+function getLlmConfig(apiKey: unknown): LlmConfig {
   if (llmProvider !== "groq") {
     throw new RequestError(`Unsupported LLM_PROVIDER "${llmProvider}". Set it to "groq".`, 503);
   }
-  const apiKey = process.env.GROQ_API_KEY?.trim();
-  if (!apiKey) {
-    throw new RequestError("Set GROQ_API_KEY in the server environment to enable generation.", 503);
+  if (typeof apiKey !== "string" || !apiKey.trim()) {
+    throw new RequestError("Enter a Groq API key to enable generation.");
   }
+  if (apiKey.trim().length > 1_000) throw new RequestError("The Groq API key is too long.");
   return {
-    apiKey,
+    apiKey: apiKey.trim(),
     baseUrl: llmBaseUrl,
     model: llmModel,
   };
@@ -226,7 +226,7 @@ app.post(
     if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > maxRows) {
       throw new RequestError(`Choose a row count between 1 and ${maxRows.toLocaleString()}.`);
     }
-    const llm = getLlmConfig();
+    const llm = getLlmConfig(request.body?.groqApiKey);
     cleanupExpiredState();
     if (generations.size >= maxPendingGenerations) {
       throw new RequestError("Too many pending previews. Wait for old previews to expire or finish an insert.", 429);

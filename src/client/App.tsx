@@ -136,6 +136,7 @@ export default function App() {
   const [tables, setTables] = useState<TableRef[]>([]);
   const [selectedIndex, setSelectedIndex] = useState("");
   const [analysis, setAnalysis] = useState<TableAnalysis | null>(null);
+  const [groqApiKey, setGroqApiKey] = useState("");
   const [prompt, setPrompt] = useState("Generate 1,000 realistic users with English names.");
   const [count, setCount] = useState("1000");
   const [generated, setGenerated] = useState<GeneratedResult | null>(null);
@@ -233,6 +234,7 @@ export default function App() {
         table: selectedTable,
         prompt,
         count: Number(count),
+        groqApiKey,
       });
       setAnalysis(result.analysis);
       setGenerated(result);
@@ -469,6 +471,22 @@ export default function App() {
               </div>
             )}
 
+            <label className="field-label groq-key-label" htmlFor="groq-api-key">Groq API key</label>
+            <input
+              id="groq-api-key"
+              className="text-input"
+              type="password"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="gsk_..."
+              value={groqApiKey}
+              disabled={busy !== null}
+              onChange={(event) => {
+                setGroqApiKey(event.target.value);
+                clearGenerated();
+              }}
+            />
+
             <label className="field-label prompt-label" htmlFor="prompt">Your prompt</label>
             <div className={`prompt-wrap ${!analysis ? "disabled" : ""}`}>
               <textarea
@@ -510,7 +528,7 @@ export default function App() {
                   <span>rows</span>
                 </div>
               </div>
-              <button type="button" className="button button-accent generate-button" onClick={generate} disabled={!analysis || busy !== null || !prompt.trim() || !validRowCount}>
+              <button type="button" className="button button-accent generate-button" onClick={generate} disabled={!analysis || busy !== null || !groqApiKey.trim() || !prompt.trim() || !validRowCount}>
                 {busy === "generate" ? <span className="spinner" /> : <Icon name="sparkles" size={17} />}
                 {busy === "generate" ? "Making your data..." : "Generate mock data"}
                 {busy !== "generate" && <Icon name="arrow" size={16} />}
@@ -519,7 +537,7 @@ export default function App() {
 
             <div className="rag-note">
               <span className="rag-mark">R</span>
-              <span><strong>Groq API.</strong> Your prompt, schema, and up to 8 relevant sample rows are sent to Groq. The API key is configured on the server and is not sent to your browser. Avoid using sensitive production data.</span>
+              <span><strong>Groq API.</strong> Your prompt, schema, and up to 8 relevant sample rows are sent to Groq. The API key is held in this browser session and sent only to this local app. Avoid using sensitive production data.</span>
             </div>
 
             {error && <div className="message message-error" role="alert">{error}</div>}
