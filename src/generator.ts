@@ -82,6 +82,12 @@ interface ColumnSamples {
   uniqueExamples: unknown[];
 }
 
+export interface LlmConfig {
+  apiKey: string;
+  baseUrl: string;
+  model: string;
+}
+
 function numericExamples(values: unknown[]): number[] {
   return values
     .map((value) => {
@@ -250,8 +256,7 @@ async function modelSeedRows(
   analysis: TableAnalysis,
   seedCount: number,
   request: string,
-  token: string,
-  model: string,
+  llm: LlmConfig,
   provider: Provider,
 ): Promise<{ rows: Record<string, unknown>[]; redisType?: RedisKeyType }> {
   const needsSchema = analysis.columns.length === 0;
@@ -265,17 +270,17 @@ async function modelSeedRows(
   };
   let response: Response;
   try {
-    response = await fetch("https://router.huggingface.co/v1/chat/completions", {
+    response = await fetch(`${llm.baseUrl.replace(/\/+$/, "")}/chat/completions`, {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${token}`,
+        Authorization: `Bearer ${llm.apiKey}`,
         "Content-Type": "application/json",
       },
       signal: AbortSignal.timeout(60_000),
       body: JSON.stringify({
-        model,
+        model: llm.model,
         temperature: 0.7,
-        max_tokens: 4096,
+        max_completion_tokens: 4096,
         response_format: { type: "json_object" },
         messages: [
           {
@@ -308,24 +313,24 @@ async function modelSeedRows(
   } catch (error) {
     const reason = error instanceof Error ? error.message : "unknown network error";
     throw new Error(
-      `Could not reach Hugging Face Inference API. Check your internet connection and try again. (${reason})`,
+      `Could not reach the Groq API. Check your internet connection and try again. (${reason})`,
     );
   }
   if (!response.ok) {
     const detail = (await response.text()).slice(0, 500);
-    throw new Error(`Hugging Face Inference API returned HTTP ${response.status}: ${detail}`);
+    throw new Error(`Groq API returned HTTP ${response.status}: ${detail}`);
   }
   const payload = (await response.json()) as {
     choices?: Array<{ message?: { content?: string | null } }>;
   };
   const content = payload.choices?.[0]?.message?.content;
-  if (!content) throw new Error("Hugging Face Inference API returned an empty response.");
+  if (!content) throw new Error("Groq API returned an empty response.");
 
   let parsed: unknown;
   try {
     parsed = JSON.parse(content);
   } catch {
-    throw new Error("Hugging Face model returned invalid JSON.");
+    throw new Error("Groq model returned invalid JSON.");
   }
   if (
     typeof parsed !== "object" ||
@@ -334,7 +339,7 @@ async function modelSeedRows(
     !Array.isArray(parsed.rows) ||
     parsed.rows.length !== seedCount
   ) {
-    throw new Error(`The Hugging Face model must return exactly ${seedCount} seed rows.`);
+    throw new Error(`The Groq model must return exactly ${seedCount} seed rows.`);
   }
   let redisType = analysis.redisType;
   if (provider === "redis" && needsSchema) {
@@ -342,7 +347,7 @@ async function modelSeedRows(
       ? parsed.redisType
       : undefined;
     if (!redisType) {
-      throw new Error("The Hugging Face model must choose a supported Redis key type for this empty prefix.");
+      throw new Error("The Groq model must choose a supported Redis key type for this empty prefix.");
     }
   }
   const allowed = new Set(
@@ -424,8 +429,7 @@ export async function createGenerationPlan(
   analysis: TableAnalysis,
   count: number,
   prompt: string,
-  token: string,
-  model: string,
+  llm: LlmConfig,
   provider: Provider,
 ): Promise<{ plan: GenerationPlan; previewRows: Record<string, unknown>[] }> {
   const retrievedSamples = retrieveSamples(analysis, prompt);
@@ -435,8 +439,7 @@ export async function createGenerationPlan(
     contextAnalysis,
     Math.min(count, 20),
     prompt,
-    token,
-    model,
+    llm,
     provider,
   );
   const seedRows = modelResult.rows;

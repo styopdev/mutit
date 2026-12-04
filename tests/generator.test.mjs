@@ -3,6 +3,12 @@ import { test } from "node:test";
 import { createGenerationPlan, generateRowsBatch } from "../src/generator.ts";
 import { buildRedisCommands, parseMysqlEnumValues } from "../src/database.ts";
 
+const testLlmConfig = {
+  apiKey: "test-token",
+  baseUrl: "https://api.groq.com/openai/v1",
+  model: "test-model",
+};
+
 async function createPlan(analysis, provider, modelRows, count = 21, redisType) {
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => new Response(
@@ -23,14 +29,56 @@ async function createPlan(analysis, provider, modelRows, count = 21, redisType) 
       analysis,
       count,
       "Generate users with a name and age",
-      "test-token",
-      "test-model",
+      testLlmConfig,
       provider,
     );
   } finally {
     globalThis.fetch = originalFetch;
   }
 }
+
+test("generation uses the configured Groq-compatible chat completions API", async () => {
+  const originalFetch = globalThis.fetch;
+  let requestUrl;
+  let requestOptions;
+  globalThis.fetch = async (url, options) => {
+    requestUrl = url;
+    requestOptions = options;
+    return new Response(
+      JSON.stringify({
+        choices: [{
+          message: {
+            content: JSON.stringify({ rows: Array.from({ length: 20 }, () => ({ name: "Ada" })) }),
+          },
+        }],
+      }),
+      { status: 200, headers: { "Content-Type": "application/json" } },
+    );
+  };
+  try {
+    await createGenerationPlan(
+      {
+        table: { name: "users" },
+        columns: [{ name: "name", dataType: "string", nullable: false, generated: false, primary: false }],
+        indexes: [],
+        samples: [],
+      },
+      20,
+      "Generate users",
+      testLlmConfig,
+      "postgres",
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
+  assert.equal(requestUrl, "https://api.groq.com/openai/v1/chat/completions");
+  assert.equal(requestOptions.headers.Authorization, "Bearer test-token");
+  const requestBody = JSON.parse(requestOptions.body);
+  assert.equal(requestBody.model, "test-model");
+  assert.equal(requestBody.max_completion_tokens, 4096);
+  assert.deepEqual(requestBody.response_format, { type: "json_object" });
+});
 
 async function createEmptyTargetPlan(provider, modelRows, redisType) {
   return createPlan(

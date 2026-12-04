@@ -7,6 +7,7 @@ import {
   createGenerationPlan,
   generateRowsBatch,
   type GenerationPlan,
+  type LlmConfig,
 } from "./generator.ts";
 import type { ConnectionConfig, TableRef } from "./shared.ts";
 
@@ -101,9 +102,27 @@ const maxRows = 1_000_000;
 const insertBatchSize = 5_000;
 const stateTtlMs = 60 * 60 * 1_000;
 const maxPendingGenerations = 100;
+const llmProvider = process.env.LLM_PROVIDER?.trim() || "groq";
+const llmBaseUrl = process.env.LLM_BASE_URL?.trim() || "https://api.groq.com/openai/v1";
+const llmModel = process.env.LLM_MODEL?.trim() || "openai/gpt-oss-120b";
 const generations = new Map<string, StoredGeneration>();
 const insertJobs = new Map<string, InsertJob>();
 let validatingInsertJobs = 0;
+
+function getLlmConfig(): LlmConfig {
+  if (llmProvider !== "groq") {
+    throw new RequestError(`Unsupported LLM_PROVIDER "${llmProvider}". Set it to "groq".`, 503);
+  }
+  const apiKey = process.env.GROQ_API_KEY?.trim();
+  if (!apiKey) {
+    throw new RequestError("Set GROQ_API_KEY in the server environment to enable generation.", 503);
+  }
+  return {
+    apiKey,
+    baseUrl: llmBaseUrl,
+    model: llmModel,
+  };
+}
 
 function cleanupExpiredState(): void {
   const cutoff = Date.now() - stateTtlMs;
@@ -200,22 +219,14 @@ app.post(
     const table = parseTable(request.body?.table);
     const prompt = request.body?.prompt;
     const count = request.body?.count;
-    const token = request.body?.hfToken;
-    const model = request.body?.model;
     if (typeof prompt !== "string" || !prompt.trim()) {
       throw new RequestError("Describe the mock data you want to generate.");
     }
     if (prompt.length > 4_000) throw new RequestError("The prompt must be 4,000 characters or fewer.");
-    if (typeof token !== "string" || !token.trim()) {
-      throw new RequestError("Enter a Hugging Face access token with Inference Providers permission.");
-    }
-    if (token.length > 1_000) throw new RequestError("The Hugging Face token is too long.");
-    if (typeof model !== "string" || !model.trim() || model.length > 200) {
-      throw new RequestError("Enter a valid Hugging Face model ID.");
-    }
     if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > maxRows) {
       throw new RequestError(`Choose a row count between 1 and ${maxRows.toLocaleString()}.`);
     }
+    const llm = getLlmConfig();
     cleanupExpiredState();
     if (generations.size >= maxPendingGenerations) {
       throw new RequestError("Too many pending previews. Wait for old previews to expire or finish an insert.", 429);
@@ -225,8 +236,7 @@ app.post(
       analysis,
       count,
       prompt.trim(),
-      token.trim(),
-      model.trim(),
+      llm,
       connection.provider,
     );
     const generationId = randomUUID();
@@ -242,7 +252,7 @@ app.post(
       count,
       rows: result.previewRows,
       retrievedCount: generation.retrievedCount,
-      generator: "huggingface",
+      generator: "groq",
       analysis: generation.analysis,
     });
   }),

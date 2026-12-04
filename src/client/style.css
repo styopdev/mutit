@@ -498,45 +498,6 @@ select.text-input {
   background: #fafbf9;
 }
 
-.ai-settings-fields {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(180px, .75fr);
-  gap: 12px;
-}
-
-.ai-token-field,
-.ai-model-field {
-  min-width: 0;
-}
-
-.ai-token-field .text-input,
-.ai-model-field .text-input {
-  height: 35px;
-  background: #fff;
-  font-size: 10px;
-}
-
-.hf-token-link {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  margin-top: 9px;
-  color: #52775b;
-  font-size: 9px;
-  font-weight: 600;
-  text-decoration: none;
-}
-
-.hf-token-link:hover {
-  color: var(--green);
-  text-decoration: underline;
-  text-underline-offset: 3px;
-}
-
-.hf-model-link {
-  margin-left: 14px;
-}
-
 .prompt-wrap textarea {
   width: 100%;
   min-height: 88px;
@@ -1044,15 +1005,6 @@ select.text-input {
 
   .generate-button {
     width: 100%;
-  }
-
-  .ai-settings-fields {
-    grid-template-columns: 1fr;
-    gap: 9px;
-  }
-
-  .hf-model-link {
-    margin-left: 10px;
   }
 
   .page-footer {

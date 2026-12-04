@@ -11,7 +11,7 @@ interface GeneratedResult {
   count: number;
   rows: Record<string, unknown>[];
   retrievedCount: number;
-  generator: "huggingface";
+  generator: "groq";
   analysis: TableAnalysis;
 }
 
@@ -138,8 +138,6 @@ export default function App() {
   const [analysis, setAnalysis] = useState<TableAnalysis | null>(null);
   const [prompt, setPrompt] = useState("Generate 1,000 realistic users with English names.");
   const [count, setCount] = useState("1000");
-  const [hfToken, setHfToken] = useState("");
-  const [model, setModel] = useState("Qwen/Qwen2.5-7B-Instruct");
   const [generated, setGenerated] = useState<GeneratedResult | null>(null);
   const [confirmInsert, setConfirmInsert] = useState(false);
   const [insertProgress, setInsertProgress] = useState<InsertProgress | null>(null);
@@ -235,8 +233,6 @@ export default function App() {
         table: selectedTable,
         prompt,
         count: Number(count),
-        hfToken,
-        model,
       });
       setAnalysis(result.analysis);
       setGenerated(result);
@@ -493,49 +489,6 @@ export default function App() {
               </div>
             </div>
 
-            <div className="ai-settings">
-              <div className="ai-settings-fields">
-                <div className="ai-token-field">
-                  <label className="field-label" htmlFor="hf-token">Hugging Face access token</label>
-                  <input
-                    id="hf-token"
-                    className="text-input"
-                    type="password"
-                    autoComplete="off"
-                    spellCheck={false}
-                    placeholder="hf_..."
-                    value={hfToken}
-                    onChange={(event) => {
-                      setHfToken(event.target.value);
-                      clearGenerated();
-                    }}
-                    disabled={busy !== null}
-                  />
-                </div>
-                <div className="ai-model-field">
-                  <label className="field-label" htmlFor="hf-model">Model</label>
-                  <input
-                    id="hf-model"
-                    className="text-input"
-                    type="text"
-                    spellCheck={false}
-                    value={model}
-                    onChange={(event) => {
-                      setModel(event.target.value);
-                      clearGenerated();
-                    }}
-                    disabled={busy !== null}
-                  />
-                </div>
-              </div>
-              <a className="hf-token-link" href="https://huggingface.co/settings/tokens/new?ownUserPermissions=inference.serverless.write&tokenType=fineGrained" target="_blank" rel="noreferrer">
-                Create a free Hugging Face token <Icon name="arrow" size={12} />
-              </a>
-              <a className="hf-token-link hf-model-link" href="https://huggingface.co/playground" target="_blank" rel="noreferrer">
-                Browse available chat models <Icon name="arrow" size={12} />
-              </a>
-            </div>
-
             <div className="generation-controls">
               <div className="count-field">
                 <label className="field-label" htmlFor="row-count">
@@ -557,7 +510,7 @@ export default function App() {
                   <span>rows</span>
                 </div>
               </div>
-              <button type="button" className="button button-accent generate-button" onClick={generate} disabled={!analysis || busy !== null || !prompt.trim() || !hfToken.trim() || !model.trim() || !validRowCount}>
+              <button type="button" className="button button-accent generate-button" onClick={generate} disabled={!analysis || busy !== null || !prompt.trim() || !validRowCount}>
                 {busy === "generate" ? <span className="spinner" /> : <Icon name="sparkles" size={17} />}
                 {busy === "generate" ? "Making your data..." : "Generate mock data"}
                 {busy !== "generate" && <Icon name="arrow" size={16} />}
@@ -566,7 +519,7 @@ export default function App() {
 
             <div className="rag-note">
               <span className="rag-mark">R</span>
-              <span><strong>Hugging Face Inference API.</strong> Your prompt, schema, and up to 8 relevant sample rows are sent to Hugging Face and its selected inference provider. The token is used for that request and is not saved. Free usage is quota-limited and model availability can change.</span>
+              <span><strong>Groq API.</strong> Your prompt, schema, and up to 8 relevant sample rows are sent to Groq. The API key is configured on the server and is not sent to your browser. Avoid using sensitive production data.</span>
             </div>
 
             {error && <div className="message message-error" role="alert">{error}</div>}
@@ -620,7 +573,7 @@ export default function App() {
                     <span className="preview-kicker">MOCK DATA PREVIEW</span>
                     <h3>{generated.count.toLocaleString()} rows, ready to go</h3>
                   </div>
-                  <span className="preview-mode">Hugging Face AI seeds · local expansion</span>
+                  <span className="preview-mode">Groq AI seeds · local expansion</span>
                 </div>
                 {generated.retrievedCount > 0 && (
                   <p className="retrieval-caption">Generation used {generated.retrievedCount} relevant sample rows as context.</p>
