@@ -11,7 +11,7 @@ interface GeneratedResult {
   count: number;
   rows: Record<string, unknown>[];
   retrievedCount: number;
-  generator: "groq";
+  generator: "gemini";
   analysis: TableAnalysis;
 }
 
@@ -136,7 +136,7 @@ export default function App() {
   const [tables, setTables] = useState<TableRef[]>([]);
   const [selectedIndex, setSelectedIndex] = useState("");
   const [analysis, setAnalysis] = useState<TableAnalysis | null>(null);
-  const [groqApiKey, setGroqApiKey] = useState("");
+  const [geminiApiKey, setGeminiApiKey] = useState("");
   const [prompt, setPrompt] = useState("Generate 1,000 realistic users with English names.");
   const [count, setCount] = useState("1000");
   const [generated, setGenerated] = useState<GeneratedResult | null>(null);
@@ -234,7 +234,7 @@ export default function App() {
         table: selectedTable,
         prompt,
         count: Number(count),
-        groqApiKey,
+        geminiApiKey,
       });
       setAnalysis(result.analysis);
       setGenerated(result);
@@ -471,18 +471,18 @@ export default function App() {
               </div>
             )}
 
-            <label className="field-label groq-key-label" htmlFor="groq-api-key">Groq API key</label>
+            <label className="field-label api-key-label" htmlFor="gemini-api-key">Gemini API key</label>
             <input
-              id="groq-api-key"
+              id="gemini-api-key"
               className="text-input"
               type="password"
               autoComplete="off"
               spellCheck={false}
-              placeholder="gsk_..."
-              value={groqApiKey}
+              placeholder="Paste your Gemini API key"
+              value={geminiApiKey}
               disabled={busy !== null}
               onChange={(event) => {
-                setGroqApiKey(event.target.value);
+                setGeminiApiKey(event.target.value);
                 clearGenerated();
               }}
             />
@@ -528,7 +528,7 @@ export default function App() {
                   <span>rows</span>
                 </div>
               </div>
-              <button type="button" className="button button-accent generate-button" onClick={generate} disabled={!analysis || busy !== null || !groqApiKey.trim() || !prompt.trim() || !validRowCount}>
+              <button type="button" className="button button-accent generate-button" onClick={generate} disabled={!analysis || busy !== null || !geminiApiKey.trim() || !prompt.trim() || !validRowCount}>
                 {busy === "generate" ? <span className="spinner" /> : <Icon name="sparkles" size={17} />}
                 {busy === "generate" ? "Making your data..." : "Generate mock data"}
                 {busy !== "generate" && <Icon name="arrow" size={16} />}
@@ -536,8 +536,8 @@ export default function App() {
             </div>
 
             <div className="rag-note">
-              <span className="rag-mark">R</span>
-              <span><strong>Groq API.</strong> Your prompt, schema, and up to 8 relevant sample rows are sent to Groq. The API key is held in this browser session and sent only to this local app. Avoid using sensitive production data.</span>
+              <span className="rag-mark">G</span>
+              <span><strong>Gemini API.</strong> Your prompt, schema, and up to 8 relevant sample rows are sent to Google. The API key is held in browser memory, sent to this local app, then forwarded to Google. Avoid using sensitive production data.</span>
             </div>
 
             {error && <div className="message message-error" role="alert">{error}</div>}
@@ -591,7 +591,7 @@ export default function App() {
                     <span className="preview-kicker">MOCK DATA PREVIEW</span>
                     <h3>{generated.count.toLocaleString()} rows, ready to go</h3>
                   </div>
-                  <span className="preview-mode">Groq AI seeds · local expansion</span>
+                  <span className="preview-mode">Gemini AI seeds · local expansion</span>
                 </div>
                 {generated.retrievedCount > 0 && (
                   <p className="retrieval-caption">Generation used {generated.retrievedCount} relevant sample rows as context.</p>

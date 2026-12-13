@@ -102,24 +102,18 @@ const maxRows = 1_000_000;
 const insertBatchSize = 5_000;
 const stateTtlMs = 60 * 60 * 1_000;
 const maxPendingGenerations = 100;
-const llmProvider = process.env.LLM_PROVIDER?.trim() || "groq";
-const llmBaseUrl = process.env.LLM_BASE_URL?.trim() || "https://api.groq.com/openai/v1";
-const llmModel = process.env.LLM_MODEL?.trim() || "openai/gpt-oss-120b";
+const llmModel = process.env.GEMINI_MODEL?.trim() || "gemini-3.8-flash";
 const generations = new Map<string, StoredGeneration>();
 const insertJobs = new Map<string, InsertJob>();
 let validatingInsertJobs = 0;
 
 function getLlmConfig(apiKey: unknown): LlmConfig {
-  if (llmProvider !== "groq") {
-    throw new RequestError(`Unsupported LLM_PROVIDER "${llmProvider}". Set it to "groq".`, 503);
-  }
   if (typeof apiKey !== "string" || !apiKey.trim()) {
-    throw new RequestError("Enter a Groq API key to enable generation.");
+    throw new RequestError("Enter a Gemini API key to enable generation.");
   }
-  if (apiKey.trim().length > 1_000) throw new RequestError("The Groq API key is too long.");
+  if (apiKey.trim().length > 1_000) throw new RequestError("The Gemini API key is too long.");
   return {
     apiKey: apiKey.trim(),
-    baseUrl: llmBaseUrl,
     model: llmModel,
   };
 }
@@ -226,7 +220,7 @@ app.post(
     if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > maxRows) {
       throw new RequestError(`Choose a row count between 1 and ${maxRows.toLocaleString()}.`);
     }
-    const llm = getLlmConfig(request.body?.groqApiKey);
+    const llm = getLlmConfig(request.body?.geminiApiKey);
     cleanupExpiredState();
     if (generations.size >= maxPendingGenerations) {
       throw new RequestError("Too many pending previews. Wait for old previews to expire or finish an insert.", 429);
@@ -252,7 +246,7 @@ app.post(
       count,
       rows: result.previewRows,
       retrievedCount: generation.retrievedCount,
-      generator: "groq",
+      generator: "gemini",
       analysis: generation.analysis,
     });
   }),

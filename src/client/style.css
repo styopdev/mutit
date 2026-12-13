@@ -474,7 +474,7 @@ select.text-input {
   font-weight: 600;
 }
 
-.groq-key-label,
+.api-key-label,
 .prompt-label {
   margin-top: 18px;
 }

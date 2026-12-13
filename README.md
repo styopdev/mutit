@@ -23,23 +23,21 @@ Open the Vite URL shown in the terminal (by default `http://127.0.0.1:5173`). Pa
 
 > Generate 1,000 realistic users with English names and unique email addresses.
 
-## Groq AI generation
+## Gemini AI generation
 
-mutit calls Groq's OpenAI-compatible chat-completions API from the Node server. Create an API key in the [Groq Console](https://console.groq.com/keys), then enter it in the Groq API key field before generating data:
+mutit calls Google's Gemini `generateContent` API from the Node server. Create an API key in [Google AI Studio](https://aistudio.google.com/api-keys), then enter it in the Gemini API key field before generating data. The default model is `gemini-3.8-flash`:
 
 ```dotenv
-LLM_PROVIDER=groq
-LLM_BASE_URL=https://api.groq.com/openai/v1
-LLM_MODEL=openai/gpt-oss-120b
+GEMINI_MODEL=gemini-3.8-flash
 ```
 
 The Node server loads `.env` automatically during `npm run dev` and `npm start`.
 
-- `LLM_PROVIDER` must be `groq`.
-- `LLM_BASE_URL` defaults to `https://api.groq.com/openai/v1`; mutit appends `/chat/completions`.
-- `LLM_MODEL` defaults to `openai/gpt-oss-120b`.
+- `GEMINI_MODEL` defaults to `gemini-3.8-flash`; set it to another Gemini model available to your API key if needed.
 
-Enter the Groq API key in the UI for each generation session. The key is held in browser memory, sent to the local API for generation, and forwarded to Groq as a bearer authorization header; mutit does not save it or store it in `.env`. Groq requests use 4096 completion tokens, `response_format: { "type": "json_object" }`, and expect a JSON object containing a `rows` array. The model generates at most 20 seed rows in one request. The prompt, table schema, and up to 8 sample rows retrieved by keyword overlap (not vector embeddings) are sent to Groq. Local expansion draws text and category values from those seeds, while typed rules generate values such as numbers, dates, and booleans. This avoids fixed name/brand catalogs and does not call the model once per output row, but large jobs can repeat seed categories. A generation request returns only a 10-row preview; the full dataset is generated in server-side batches after you confirm insertion.
+Enter the Gemini API key in the UI for each generation session. The key is held in browser memory, sent to the local API for generation, and forwarded to Google in the `x-goog-api-key` header; mutit does not save it or store it in `.env`. Gemini requests use JSON response mode with up to 4096 output tokens and expect a JSON object containing a `rows` array. The model generates at most 20 seed rows in one request. The prompt, table schema, and up to 8 sample rows retrieved by keyword overlap (not vector embeddings) are sent to Gemini. Local expansion draws text and category values from those seeds, while typed rules generate values such as numbers, dates, and booleans. This avoids fixed name/brand catalogs and does not call the model once per output row, but large jobs can repeat seed categories. A generation request returns only a 10-row preview; the full dataset is generated in server-side batches after you confirm insertion.
+
+The Gemini API has a limited free tier, subject to model availability and rate limits. Check Google's current [Gemini API pricing](https://ai.google.dev/gemini-api/docs/pricing); on the free tier, Google may use submitted content to improve its products.
 
 Explicit enum choices are included in the generation context and enforced for PostgreSQL enum types, MySQL `ENUM` columns, and MongoDB `$jsonSchema` enum validators. AI values outside those choices are replaced with allowed values. MongoDB collections without enum validators and Redis targets do not expose enum constraints to mutit.
 
@@ -60,7 +58,7 @@ Benchmark with the target database and table before relying on million-row jobs.
 ## Safety and current scope
 
 - Database credentials are held only in the browser's in-memory form state and sent to the local API for each request; mutit does not save them.
-- The Groq API key is entered in the browser, held in memory, sent to the local API, and forwarded to Groq as an authorization header; mutit does not save it. The prompt, schema (including index metadata), and selected sample rows are sent to Groq; do not use this with sensitive production data.
+- The Gemini API key is entered in the browser, held in memory, sent to the local API, and forwarded to Google; mutit does not save it. The prompt, schema (including index metadata), and selected sample rows are sent to Gemini; do not use this with sensitive production data.
 - Connections are read for table/key-prefix discovery and analysis. Inserts happen only after preview and a separate confirmation.
 - The API binds to `127.0.0.1` by default. Keep it local and use database credentials with only the permissions you need.
 - Preview plans and insert-job state are kept in server memory for up to one hour. Restarting the server loses pending previews and job progress; it does not undo batches already inserted.

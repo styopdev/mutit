@@ -5,7 +5,6 @@ import { buildRedisCommands, parseMysqlEnumValues } from "../src/database.ts";
 
 const testLlmConfig = {
   apiKey: "test-token",
-  baseUrl: "https://api.groq.com/openai/v1",
   model: "test-model",
 };
 
@@ -13,12 +12,14 @@ async function createPlan(analysis, provider, modelRows, count = 21, redisType) 
   const originalFetch = globalThis.fetch;
   globalThis.fetch = async () => new Response(
     JSON.stringify({
-      choices: [{
-        message: {
-          content: JSON.stringify({
-            ...(redisType ? { redisType } : {}),
-            rows: modelRows,
-          }),
+      candidates: [{
+        content: {
+          parts: [{
+            text: JSON.stringify({
+              ...(redisType ? { redisType } : {}),
+              rows: modelRows,
+            }),
+          }],
         },
       }],
     }),
@@ -37,7 +38,7 @@ async function createPlan(analysis, provider, modelRows, count = 21, redisType) 
   }
 }
 
-test("generation uses the configured Groq-compatible chat completions API", async () => {
+test("generation uses the Gemini generateContent API and JSON response mode", async () => {
   const originalFetch = globalThis.fetch;
   let requestUrl;
   let requestOptions;
@@ -46,9 +47,12 @@ test("generation uses the configured Groq-compatible chat completions API", asyn
     requestOptions = options;
     return new Response(
       JSON.stringify({
-        choices: [{
-          message: {
-            content: JSON.stringify({ rows: Array.from({ length: 20 }, () => ({ name: "Ada" })) }),
+        candidates: [{
+          content: {
+            parts: [
+              { text: "internal reasoning", thought: true },
+              { text: JSON.stringify({ rows: Array.from({ length: 20 }, () => ({ name: "Ada" })) }) },
+            ],
           },
         }],
       }),
@@ -72,12 +76,18 @@ test("generation uses the configured Groq-compatible chat completions API", asyn
     globalThis.fetch = originalFetch;
   }
 
-  assert.equal(requestUrl, "https://api.groq.com/openai/v1/chat/completions");
-  assert.equal(requestOptions.headers.Authorization, "Bearer test-token");
+  assert.equal(
+    requestUrl,
+    "https://generativelanguage.googleapis.com/v1beta/models/test-model:generateContent",
+  );
+  assert.equal(requestOptions.headers["x-goog-api-key"], "test-token");
   const requestBody = JSON.parse(requestOptions.body);
-  assert.equal(requestBody.model, "test-model");
-  assert.equal(requestBody.max_completion_tokens, 4096);
-  assert.deepEqual(requestBody.response_format, { type: "json_object" });
+  assert.equal(requestBody.generationConfig.maxOutputTokens, 4096);
+  assert.equal(requestBody.generationConfig.responseMimeType, "application/json");
+  assert.equal(requestBody.generationConfig.temperature, 0.7);
+  assert.match(requestBody.systemInstruction.parts[0].text, /synthetic database records/);
+  assert.equal(requestBody.contents[0].role, "user");
+  assert.deepEqual(JSON.parse(requestBody.contents[0].parts[0].text).request, "Generate users");
 });
 
 async function createEmptyTargetPlan(provider, modelRows, redisType) {
