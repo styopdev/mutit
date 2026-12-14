@@ -1,3 +1,4 @@
+
 # mutit
 
 Prompt-driven mock data generation for PostgreSQL, MySQL, MongoDB, and Redis.
@@ -13,7 +14,9 @@ Table analysis reports index names, indexed columns, and unique/primary status f
 Requirements: Node.js 22.18 or newer.
 
 The client build targets Chrome 87+, Edge 88+, Firefox 78+, and Safari 14.1+. Internet Explorer is not supported.
+<img width="600"  alt="mutit2Capture" src="https://github.com/user-attachments/assets/f90378ef-c67f-4415-8983-039b62205782" />
 
+<img width="600" alt="mutitCapture" src="https://github.com/user-attachments/assets/df987feb-0f35-4741-9ae8-578918f0ad57" />
 ```sh
 npm install
 npm run dev
