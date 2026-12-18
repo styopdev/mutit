@@ -45,6 +45,12 @@ Explicit enum choices are included in the generation context and enforced for Po
 
 The UI and API accept up to 1,000,000 rows. After confirmation, mutit generates and sends rows in 5,000-row batches, keeping the full dataset out of the browser and reporting insert progress. PostgreSQL and MySQL batches are committed individually, and Redis batches use `MULTI/EXEC`; if a later batch fails, earlier batches remain inserted. The current implementation opens and closes a database connection for each batch, so network latency can add noticeable overhead.
 
+Inserted records are marked for later cleanup: PostgreSQL and MySQL tables get an `isMutit` boolean column if needed (existing rows default to `false`), MongoDB documents get `isMutit: true` (strict JSON Schema validators are extended to allow it), and Redis-generated keys carry an internal marker in their names. These markers are added during insertion and are not shown in the preview or app interface.
+
+After analyzing a target, **Revert all Mutit data** permanently deletes marked rows, documents, or Redis keys from that target and removes any `isMutit` column, document field, or validator property found there. It requires a separate confirmation and does not affect other tables or collections. Views are not selectable targets; rollback also refuses to proceed when a view depends on the selected SQL table or MongoDB collection.
+
+Rollback can require multiple database operations and is not atomic on every provider. In particular, MySQL commits row deletion before dropping the marker column; if a later step fails, the error reports the partial result and the rollback can be retried.
+
 This is a supported batch size in the application, not a guarantee that every million-row job will succeed. Actual performance and success depend on the database, row size, indexes, constraints, available resources, and server limits:
 
 - PostgreSQL supports multi-row `INSERT`, and mutit caps query parameters at 50,000 (below PostgreSQL's documented 65,535 limit). PostgreSQL recommends `COPY` for faster large data loads; mutit does not use `COPY` yet.

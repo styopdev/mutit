@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type {
   ConnectionConfig,
   Provider,
@@ -22,7 +22,12 @@ interface InsertProgress {
   error?: string;
 }
 
-type BusyAction = "connect" | "analyze" | "generate" | "insert" | null;
+interface RevertResult {
+  deletedCount: number;
+  metadataRemoved: boolean;
+}
+
+type BusyAction = "connect" | "analyze" | "generate" | "insert" | "revert" | null;
 
 const providerDetails: Record<Provider, { label: string; placeholder: string }> = {
   postgres: {
@@ -141,10 +146,18 @@ export default function App() {
   const [count, setCount] = useState("1000");
   const [generated, setGenerated] = useState<GeneratedResult | null>(null);
   const [confirmInsert, setConfirmInsert] = useState(false);
+  const [confirmRevert, setConfirmRevert] = useState(false);
   const [insertProgress, setInsertProgress] = useState<InsertProgress | null>(null);
   const [busy, setBusy] = useState<BusyAction>(null);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
+  const [toast, setToast] = useState("");
+
+  useEffect(() => {
+    if (!toast) return;
+    const timeout = window.setTimeout(() => setToast(""), 5000);
+    return () => window.clearTimeout(timeout);
+  }, [toast]);
 
   const selectedTable = selectedIndex === "" ? null : tables[Number(selectedIndex)] ?? null;
   const connection = useMemo<ConnectionConfig>(
@@ -164,7 +177,9 @@ export default function App() {
   function clearResults() {
     setAnalysis(null);
     clearGenerated();
+    setConfirmRevert(false);
     setNotice("");
+    setToast("");
   }
 
   function clearGenerated() {
@@ -207,6 +222,7 @@ export default function App() {
     setNotice("");
     setGenerated(null);
     setConfirmInsert(false);
+    setConfirmRevert(false);
     try {
       const result = await post<TableAnalysis>("/api/analyze", {
         connection,
@@ -216,6 +232,37 @@ export default function App() {
     } catch (caught) {
       setAnalysis(null);
       setError(caught instanceof Error ? caught.message : "Could not analyze the table.");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function revertMutit() {
+    if (!selectedTable) return;
+    setBusy("revert");
+    setError("");
+    setNotice("");
+    setToast("");
+    try {
+      const result = await post<RevertResult>("/api/revert", {
+        connection,
+        table: selectedTable,
+        confirmed: true,
+      });
+      setAnalysis(null);
+      clearGenerated();
+      setConfirmRevert(false);
+      const recordType = provider === "redis" ? "keys" : "records";
+      const markerMessage = result.metadataRemoved
+        ? "Mutit marker metadata was removed."
+        : "No Mutit marker metadata was present.";
+      setToast(
+        result.deletedCount === 0
+          ? `No data found in ${tableLabel(selectedTable)}. ${markerMessage}`
+          : `Unmutit complete: removed ${result.deletedCount.toLocaleString()} marked ${recordType} from ${tableLabel(selectedTable)}. ${markerMessage}`,
+      );
+    } catch (caught) {
+      setError(caught instanceof Error ? caught.message : "Could not revert Mutit data.");
     } finally {
       setBusy(null);
     }
@@ -269,6 +316,9 @@ export default function App() {
         await new Promise((resolve) => setTimeout(resolve, 750));
         const progress = await get<InsertProgress>(`/api/insert/${encodeURIComponent(jobId)}`);
         setInsertProgress(progress);
+        if (progress.inserted > 0) {
+          setAnalysis((current) => current ? { ...current, hasMutitData: true } : current);
+        }
         if (progress.status === "completed") {
           setNotice(`${progress.inserted.toLocaleString()} rows inserted into ${tableLabel(selectedTable)}.`);
           setGenerated(null);
@@ -294,6 +344,7 @@ export default function App() {
 
   return (
     <div className="app-shell">
+      {toast && <div className="success-toast" role="status" aria-live="polite">{toast}</div>}
       <header className="topbar">
         <a className="brand" href="/" aria-label="mutit home">
           <span className="brand-mark">m</span>
@@ -463,6 +514,50 @@ export default function App() {
               <div className="empty-analysis">
                 <Icon name="database" size={20} />
                 <span>Connect and analyze a table, collection, or Redis key prefix to get started.</span>
+              </div>
+            )}
+            {analysis && analysis.hasMutitData && (
+              <div className="revert-actions">
+                {confirmRevert ? (
+                  <>
+                    <span className="confirm-copy">
+                      This permanently deletes marked records from <strong>{tableLabel(analysis.table)}</strong>,
+                      removes any <code>isMutit</code> column or field, and deletes Mutit-tagged Redis keys.
+                      Existing <code>isMutit</code> metadata is removed too.
+                    </span>
+                    <button
+                      type="button"
+                      className="button button-outline cancel-button"
+                      onClick={() => setConfirmRevert(false)}
+                      disabled={busy !== null}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="button button-danger insert-button"
+                      onClick={revertMutit}
+                      disabled={busy !== null || insertProgress?.status === "running"}
+                    >
+                      {busy === "revert" ? <span className="spinner" /> : null}
+                      {busy === "revert" ? "Reverting..." : "Confirm revert"}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <span className="insert-hint">
+                      Mutit-marked data was found. Revert will permanently remove it and any marker metadata.
+                    </span>
+                    <button
+                      type="button"
+                      className="button button-danger insert-button"
+                      onClick={() => setConfirmRevert(true)}
+                      disabled={busy !== null || insertProgress?.status === "running"}
+                    >
+                      Revert all Mutit data
+                    </button>
+                  </>
+                )}
               </div>
             )}
             {analysis && analysis.columns.length === 0 && (

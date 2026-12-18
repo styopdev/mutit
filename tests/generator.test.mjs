@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createGenerationPlan, generateRowsBatch } from "../src/generator.ts";
-import { buildRedisCommands, parseMysqlEnumValues } from "../src/database.ts";
+import {
+  buildRedisCommands,
+  extendMongoValidatorForMutit,
+  findDependentMongoView,
+  parseMysqlEnumValues,
+  removeMutitFromMongoValidator,
+} from "../src/database.ts";
 
 const testLlmConfig = {
   apiKey: "test-token",
@@ -251,6 +257,98 @@ test("MySQL enum metadata parser handles escaped quotes and commas", () => {
   );
   assert.equal(parseMysqlEnumValues("varchar(20)"), undefined);
   assert.equal(parseMysqlEnumValues("enum('unfinished') trailing"), undefined);
+});
+
+test("strict MongoDB validators allow the Mutit marker without changing other rules", () => {
+  const validator = {
+    $jsonSchema: {
+      bsonType: "object",
+      required: ["name"],
+      properties: { name: { bsonType: "string" } },
+      additionalProperties: false,
+    },
+  };
+  const extension = extendMongoValidatorForMutit(validator);
+
+  assert.equal(extension.changed, true);
+  assert.deepEqual(extension.validator, {
+    $jsonSchema: {
+      bsonType: "object",
+      required: ["name"],
+      properties: {
+        name: { bsonType: "string" },
+        isMutit: { bsonType: "bool" },
+      },
+      additionalProperties: false,
+    },
+  });
+  assert.deepEqual(validator.$jsonSchema.properties, { name: { bsonType: "string" } });
+  assert.equal(extendMongoValidatorForMutit({ $jsonSchema: { bsonType: "object" } }).changed, false);
+
+  const composed = extendMongoValidatorForMutit({
+    $jsonSchema: {
+      allOf: [{
+        properties: { name: { bsonType: "string" } },
+        additionalProperties: false,
+      }],
+    },
+  });
+  assert.equal(composed.changed, true);
+  assert.deepEqual(composed.validator, {
+    $jsonSchema: {
+      allOf: [{
+        properties: {
+          name: { bsonType: "string" },
+          isMutit: { bsonType: "bool" },
+        },
+        additionalProperties: false,
+      }],
+    },
+  });
+});
+
+test("MongoDB rollback removes the Mutit field from strict validator rules", () => {
+  const extension = removeMutitFromMongoValidator({
+    $and: [{
+      $jsonSchema: {
+        allOf: [{
+          required: ["name", "isMutit"],
+          properties: {
+            name: { bsonType: "string" },
+            isMutit: { bsonType: "bool" },
+          },
+          additionalProperties: false,
+        }],
+      },
+    }],
+  });
+
+  assert.equal(extension.changed, true);
+  assert.deepEqual(extension.validator, {
+    $and: [{
+      $jsonSchema: {
+        allOf: [{
+          required: ["name"],
+          properties: { name: { bsonType: "string" } },
+          additionalProperties: false,
+        }],
+      },
+    }],
+  });
+});
+
+test("MongoDB view dependency checks include view-on, lookup, and transitive sources", () => {
+  const views = [
+    { name: "nested_view", options: { viewOn: "user_view" } },
+    { name: "user_view", options: { viewOn: "users" } },
+    { name: "joined_view", options: { viewOn: "orders", pipeline: [{ $lookup: { from: "users" } }] } },
+    { name: "unrelated_view", options: { viewOn: "products" } },
+  ];
+
+  assert.equal(findDependentMongoView(views, "users"), "nested_view");
+  assert.equal(findDependentMongoView(views, "orders"), "joined_view");
+  assert.equal(findDependentMongoView(views, "products"), "unrelated_view");
+  assert.equal(findDependentMongoView(views, "missing"), undefined);
 });
 
 test("Redis key types map to valid native write commands", () => {

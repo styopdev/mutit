@@ -1,5 +1,5 @@
 import { MongoClient, type Db, type Document } from "mongodb";
-import mysql, { type RowDataPacket } from "mysql2/promise";
+import mysql, { type ResultSetHeader, type RowDataPacket } from "mysql2/promise";
 import { Client } from "pg";
 import { createClient } from "redis";
 import { randomUUID } from "node:crypto";
@@ -316,7 +316,23 @@ async function analyzePostgres(
     const rows = await client.query(
       `SELECT * FROM ${quotePostgres(schema)}.${quotePostgres(table.name)} LIMIT ${sampleLimit}`,
     );
-    return { table, columns, indexes, samples: rows.rows as Record<string, unknown>[] };
+    const markerName = columns.find((column) => column.name === "isMutit")?.name
+      ?? columns.find((column) => column.name.toLowerCase() === "ismutit")?.name;
+    const hasMutitData = markerName
+      ? (await client.query<{ found: boolean }>(
+          `SELECT EXISTS (
+             SELECT 1 FROM ${quotePostgres(schema)}.${quotePostgres(table.name)}
+             WHERE ${quotePostgres(markerName)} IS TRUE
+           ) AS found`,
+        )).rows[0].found
+      : false;
+    return {
+      table,
+      columns,
+      indexes,
+      samples: rows.rows as Record<string, unknown>[],
+      hasMutitData,
+    };
   } finally {
     await client.end();
   }
@@ -400,7 +416,23 @@ async function analyzeMysql(
       ? `${quoteMysql(table.schema)}.${quoteMysql(table.name)}`
       : quoteMysql(table.name);
     const [samples] = await db.query(`SELECT * FROM ${qualifiedTable} LIMIT ${sampleLimit}`);
-    return { table, columns, indexes, samples: samples as Record<string, unknown>[] };
+    const markerName = columns.find((column) => column.name.toLowerCase() === "ismutit")?.name;
+    let hasMutitData = false;
+    if (markerName) {
+      const [markerRows] = await db.query<Array<RowDataPacket & { found: number }>>(
+        `SELECT EXISTS (
+           SELECT 1 FROM ${qualifiedTable} WHERE ${quoteMysql(markerName)} IS TRUE
+         ) AS found`,
+      );
+      hasMutitData = Boolean(markerRows[0]?.found);
+    }
+    return {
+      table,
+      columns,
+      indexes,
+      samples: samples as Record<string, unknown>[],
+      hasMutitData,
+    };
   } finally {
     await db.end();
   }
@@ -418,6 +450,133 @@ function inferMongoType(value: unknown): string {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (!isRecord(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+export function findDependentMongoView(
+  views: Array<{ name: string; options?: Record<string, unknown> }>,
+  targetCollection: string,
+): string | undefined {
+  const dependencies = new Map<string, Set<string>>();
+  const collectPipelineSources = (value: unknown, sources: Set<string>): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) collectPipelineSources(item, sources);
+      return;
+    }
+    if (!isPlainRecord(value)) return;
+
+    for (const [key, nested] of Object.entries(value)) {
+      if (key === "from") {
+        if (typeof nested === "string") sources.add(nested);
+        else if (isPlainRecord(nested) && typeof nested.coll === "string") {
+          sources.add(nested.coll);
+        }
+      } else if (key === "$unionWith") {
+        if (typeof nested === "string") sources.add(nested);
+        else if (isPlainRecord(nested) && typeof nested.coll === "string") {
+          sources.add(nested.coll);
+        }
+      }
+      collectPipelineSources(nested, sources);
+    }
+  };
+
+  for (const view of views) {
+    const sources = new Set<string>();
+    const viewOn = view.options?.viewOn;
+    if (typeof viewOn === "string") sources.add(viewOn);
+    else if (isPlainRecord(viewOn) && typeof viewOn.coll === "string") {
+      sources.add(viewOn.coll);
+    }
+    collectPipelineSources(view.options?.pipeline, sources);
+    dependencies.set(view.name, sources);
+  }
+
+  const dependsOnTarget = (name: string, visited: Set<string>): boolean => {
+    if (name === targetCollection) return true;
+    if (visited.has(name)) return false;
+    visited.add(name);
+    return [...(dependencies.get(name) ?? [])].some((source) => dependsOnTarget(source, visited));
+  };
+
+  return views.find((view) => dependsOnTarget(view.name, new Set()))?.name;
+}
+
+function transformMongoValidatorSchemas(
+  validator: unknown,
+  transformSchema: (schema: Record<string, unknown>) => Record<string, unknown>,
+): unknown {
+  const compositionKeys = ["allOf", "anyOf", "oneOf", "if", "then", "else"];
+  const visitSchema = (value: unknown): unknown => {
+    if (!isPlainRecord(value)) return value;
+    const result = { ...transformSchema(value) };
+    for (const key of compositionKeys) {
+      const nested = result[key];
+      if (Array.isArray(nested)) {
+        result[key] = nested.map(visitSchema);
+      } else if (isPlainRecord(nested)) {
+        result[key] = visitSchema(nested);
+      }
+    }
+    return result;
+  };
+  const visitValidator = (value: unknown): unknown => {
+    if (Array.isArray(value)) return value.map(visitValidator);
+    if (!isPlainRecord(value)) return value;
+
+    const result: Record<string, unknown> = {};
+    for (const [key, nested] of Object.entries(value)) {
+      result[key] = key === "$jsonSchema"
+        ? visitSchema(nested)
+        : visitValidator(nested);
+    }
+    return result;
+  };
+  return visitValidator(validator);
+}
+
+export function extendMongoValidatorForMutit(
+  validator: unknown,
+): { validator: unknown; changed: boolean } {
+  let changed = false;
+  const extendedValidator = transformMongoValidatorSchemas(validator, (schema) => {
+    if (schema.additionalProperties !== false) return schema;
+    const properties = isPlainRecord(schema.properties) ? { ...schema.properties } : {};
+    if (Object.hasOwn(properties, "isMutit")) return schema;
+    properties.isMutit = { bsonType: "bool" };
+    changed = true;
+    return { ...schema, properties };
+  });
+  return { validator: extendedValidator, changed };
+}
+
+export function removeMutitFromMongoValidator(
+  validator: unknown,
+): { validator: unknown; changed: boolean } {
+  let changed = false;
+  const cleanedValidator = transformMongoValidatorSchemas(validator, (schema) => {
+    let result = schema;
+    if (isPlainRecord(schema.properties) && Object.hasOwn(schema.properties, "isMutit")) {
+      const properties = { ...schema.properties };
+      delete properties.isMutit;
+      result = { ...result, properties };
+      changed = true;
+    }
+    if (Array.isArray(schema.required) && schema.required.includes("isMutit")) {
+      result = {
+        ...result,
+        required: schema.required.filter((name) => name !== "isMutit"),
+      };
+      changed = true;
+    }
+    return result;
+  });
+  return { validator: cleanedValidator, changed };
 }
 
 function mongoValidatorColumns(validator: unknown): ColumnInfo[] {
@@ -526,7 +685,11 @@ async function analyzeMongo(
       unique: index.unique === true,
       primary: index.name === "_id_",
     }));
-    return { table, columns, indexes, samples };
+    const hasMutitData = (await db.collection(table.name).findOne(
+      { isMutit: true },
+      { projection: { _id: 1 } },
+    )) !== null;
+    return { table, columns, indexes, samples, hasMutitData };
   } finally {
     await client.close();
   }
@@ -657,6 +820,16 @@ async function analyzeRedis(
     const samples = redisType
       ? sampledKeys.filter((item) => item.type === redisType).map((item) => item.sample)
       : [];
+    let hasMutitData = false;
+    for await (const keys of client.scanIterator({
+      MATCH: `${escapeRedisGlob(prefix)}mutit:*`,
+      COUNT: 100,
+    })) {
+      if (keys.length) {
+        hasMutitData = true;
+        break;
+      }
+    }
     let columns: ColumnInfo[];
     if (!redisType || !samples.length) {
       columns = [];
@@ -686,7 +859,7 @@ async function analyzeRedis(
         primary: false,
       }];
     }
-    return { table, columns, indexes: [], samples, redisType };
+    return { table, columns, indexes: [], samples, hasMutitData, redisType };
   } finally {
     await client.close();
   }
@@ -724,6 +897,312 @@ function normalizeRows(
     }
     return normalized;
   });
+}
+
+function addMutitColumn(columns: ColumnInfo[], name = "isMutit"): ColumnInfo[] {
+  const marker = columns.find((column) => column.name === name);
+  if (marker) {
+    return columns.map((column) => (
+      column === marker ? { ...column, generated: false } : column
+    ));
+  }
+  return [
+    ...columns,
+    {
+      name,
+      dataType: "boolean",
+      nullable: false,
+      generated: false,
+      primary: false,
+    },
+  ];
+}
+
+export async function prepareMutitInsert(
+  connection: ConnectionConfig,
+  table: TableRef,
+  columns: ColumnInfo[],
+): Promise<ColumnInfo[]> {
+  if (connection.provider === "postgres") {
+    const client = await openPostgres(connection);
+    try {
+      if (!columns.some((column) => column.name === "isMutit")) {
+        const qualified = `${quotePostgres(table.schema ?? "public")}.${quotePostgres(table.name)}`;
+        await client.query(
+          `ALTER TABLE ${qualified}
+           ADD COLUMN IF NOT EXISTS ${quotePostgres("isMutit")} BOOLEAN NOT NULL DEFAULT FALSE`,
+        );
+      }
+    } finally {
+      await client.end();
+    }
+    return addMutitColumn(columns);
+  }
+
+  if (connection.provider === "mysql") {
+    const db = await openMysql(connection);
+    const marker = columns.find((column) => column.name.toLowerCase() === "ismutit");
+    const qualified = table.schema
+      ? `${quoteMysql(table.schema)}.${quoteMysql(table.name)}`
+      : quoteMysql(table.name);
+    try {
+      if (!marker) {
+        try {
+          await db.query(
+            `ALTER TABLE ${qualified}
+             ADD COLUMN ${quoteMysql("isMutit")} BOOLEAN NOT NULL DEFAULT FALSE`,
+          );
+        } catch (error) {
+          if (
+            typeof error !== "object" ||
+            error === null ||
+            !("code" in error) ||
+            error.code !== "ER_DUP_FIELDNAME"
+          ) {
+            throw error;
+          }
+        }
+      }
+    } finally {
+      await db.end();
+    }
+    return addMutitColumn(columns, marker?.name ?? "isMutit");
+  }
+
+  if (connection.provider === "mongodb") {
+    const { client, db } = await openMongo(connection);
+    try {
+      const collectionInfo = await db
+        .listCollections({ name: table.name }, { nameOnly: false })
+        .next();
+      if (!collectionInfo) throw new Error("The selected collection is no longer available.");
+      const extension = extendMongoValidatorForMutit(collectionInfo.options?.validator);
+      if (extension.changed) {
+        await db.command({
+          collMod: table.name,
+          validator: extension.validator,
+        });
+      }
+    } finally {
+      await client.close();
+    }
+  }
+
+  return columns;
+}
+
+export interface MutitRevertResult {
+  deletedCount: number;
+  metadataRemoved: boolean;
+}
+
+async function revertPostgresMutit(
+  connection: ConnectionConfig,
+  table: TableRef,
+): Promise<MutitRevertResult> {
+  const client = await openPostgres(connection);
+  const schemaName = table.schema ?? "public";
+  const qualified = `${quotePostgres(schemaName)}.${quotePostgres(table.name)}`;
+  try {
+    await client.query("BEGIN");
+    try {
+      const marker = await client.query<{ column_name: string }>(
+        `SELECT column_name FROM information_schema.columns
+         WHERE table_schema = $1 AND table_name = $2 AND LOWER(column_name) = LOWER($3)
+         ORDER BY (column_name = $3) DESC
+         LIMIT 1`,
+        [schemaName, table.name, "isMutit"],
+      );
+      const markerColumn = marker.rows[0]?.column_name;
+      if (!markerColumn) {
+        await client.query("COMMIT");
+        return { deletedCount: 0, metadataRemoved: false };
+      }
+      const markerName = quotePostgres(markerColumn);
+
+      const dependentView = await client.query<{ view_schema: string; view_name: string }>(
+        `SELECT view_schema, view_name
+         FROM information_schema.view_table_usage
+         WHERE table_schema = $1 AND table_name = $2
+         LIMIT 1`,
+        [schemaName, table.name],
+      );
+      if (dependentView.rowCount) {
+        const view = dependentView.rows[0];
+        throw new Error(
+          `Cannot revert Mutit data because view "${view.view_schema}.${view.view_name}" depends on this table. No data was changed.`,
+        );
+      }
+
+      const deleted = await client.query(
+        `DELETE FROM ${qualified} WHERE ${markerName} IS TRUE`,
+      );
+      await client.query(`ALTER TABLE ${qualified} DROP COLUMN ${markerName}`);
+      await client.query("COMMIT");
+      return { deletedCount: deleted.rowCount ?? 0, metadataRemoved: true };
+    } catch (error) {
+      await client.query("ROLLBACK");
+      throw error;
+    }
+  } finally {
+    await client.end();
+  }
+}
+
+async function revertMysqlMutit(
+  connection: ConnectionConfig,
+  table: TableRef,
+): Promise<MutitRevertResult> {
+  const db = await openMysql(connection);
+  const qualified = table.schema
+    ? `${quoteMysql(table.schema)}.${quoteMysql(table.name)}`
+    : quoteMysql(table.name);
+  try {
+    const [columns] = await db.query<
+      Array<RowDataPacket & { COLUMN_NAME: string }>
+    >(
+      `SELECT COLUMN_NAME
+       FROM information_schema.columns
+       WHERE TABLE_SCHEMA = COALESCE(?, DATABASE())
+         AND TABLE_NAME = ?
+         AND LOWER(COLUMN_NAME) = LOWER(?)
+       LIMIT 1`,
+      [table.schema ?? connection.database ?? null, table.name, "isMutit"],
+    );
+    const markerName = columns[0]?.COLUMN_NAME;
+    if (!markerName) return { deletedCount: 0, metadataRemoved: false };
+
+    const [dependentViews] = await db.query<
+      Array<RowDataPacket & { VIEW_SCHEMA: string; VIEW_NAME: string }>
+    >(
+      `SELECT VIEW_SCHEMA, VIEW_NAME
+       FROM information_schema.view_table_usage
+       WHERE TABLE_SCHEMA = COALESCE(?, DATABASE())
+         AND TABLE_NAME = ?
+       LIMIT 1`,
+      [table.schema ?? connection.database ?? null, table.name],
+    );
+    if (dependentViews.length) {
+      const view = dependentViews[0];
+      throw new Error(
+        `Cannot revert Mutit data because view "${view.VIEW_SCHEMA}.${view.VIEW_NAME}" depends on this table. No data was changed.`,
+      );
+    }
+
+    await db.beginTransaction();
+    let deletedCount: number;
+    try {
+      const [deleted] = await db.query<ResultSetHeader>(
+        `DELETE FROM ${qualified} WHERE ${quoteMysql(markerName)} IS TRUE`,
+      );
+      deletedCount = deleted.affectedRows;
+      await db.commit();
+    } catch (error) {
+      await db.rollback();
+      throw error;
+    }
+
+    try {
+      await db.query(`ALTER TABLE ${qualified} DROP COLUMN ${quoteMysql(markerName)}`);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "Unknown schema error.";
+      throw new Error(
+        `Deleted ${deletedCount} marked rows, but could not remove the "${markerName}" column: ${detail}`,
+      );
+    }
+    return { deletedCount, metadataRemoved: true };
+  } finally {
+    await db.end();
+  }
+}
+
+async function revertMongoMutit(
+  connection: ConnectionConfig,
+  table: TableRef,
+): Promise<MutitRevertResult> {
+  const { client, db } = await openMongo(connection);
+  try {
+    const collectionInfo = await db
+      .listCollections({ name: table.name }, { nameOnly: false })
+      .next();
+    if (!collectionInfo) throw new Error("The selected collection is no longer available.");
+    const views = await db.listCollections({ type: "view" }, { nameOnly: false }).toArray();
+    const dependentView = findDependentMongoView(views, table.name);
+    if (dependentView) {
+      throw new Error(
+        `Cannot revert Mutit data because view "${dependentView}" depends on this collection. No data was changed.`,
+      );
+    }
+
+    const collection = db.collection(table.name);
+    const extension = removeMutitFromMongoValidator(collectionInfo.options?.validator);
+    if (extension.changed) {
+      await db.command({
+        collMod: table.name,
+        validator: extension.validator,
+      });
+    }
+    const deleted = await collection.deleteMany({ isMutit: true });
+    const cleared = await collection.updateMany(
+      { isMutit: { $exists: true } },
+      { $unset: { isMutit: "" } },
+    );
+    return {
+      deletedCount: deleted.deletedCount,
+      metadataRemoved: deleted.deletedCount > 0 || cleared.modifiedCount > 0 || extension.changed,
+    };
+  } finally {
+    await client.close();
+  }
+}
+
+async function revertRedisMutit(
+  connection: ConnectionConfig,
+  table: TableRef,
+): Promise<MutitRevertResult> {
+  const prefix = redisKeyPrefix(connection);
+  if (table.name !== prefix) throw new Error("The selected Redis key prefix has changed.");
+
+  const client = await openRedis(connection);
+  let deletedCount = 0;
+  let batch: string[] = [];
+  try {
+    const pattern = `${escapeRedisGlob(prefix)}mutit:*`;
+    for await (const keys of client.scanIterator({ MATCH: pattern, COUNT: 100 })) {
+      for (const key of keys) {
+        batch.push(key);
+        if (batch.length >= 500) {
+          const command = ["DEL", ...batch] as const;
+          const deleted = await client.sendCommand(command);
+          if (typeof deleted !== "number") {
+            throw new Error("Redis DEL returned an unexpected result.");
+          }
+          deletedCount += deleted;
+          batch = [];
+        }
+      }
+    }
+    if (batch.length) {
+      const command = ["DEL", ...batch] as const;
+      const deleted = await client.sendCommand(command);
+      if (typeof deleted !== "number") throw new Error("Redis DEL returned an unexpected result.");
+      deletedCount += deleted;
+    }
+    return { deletedCount, metadataRemoved: deletedCount > 0 };
+  } finally {
+    await client.close();
+  }
+}
+
+export async function revertMutitRecords(
+  connection: ConnectionConfig,
+  table: TableRef,
+): Promise<MutitRevertResult> {
+  validateConnection(connection);
+  if (connection.provider === "postgres") return revertPostgresMutit(connection, table);
+  if (connection.provider === "mysql") return revertMysqlMutit(connection, table);
+  if (connection.provider === "mongodb") return revertMongoMutit(connection, table);
+  return revertRedisMutit(connection, table);
 }
 
 async function insertPostgres(
@@ -906,7 +1385,7 @@ async function insertRedis(
   try {
     const transaction = client.multi();
     for (const row of rows) {
-      const key = `${prefix}${randomUUID()}`;
+      const key = `${prefix}mutit:${randomUUID()}`;
       for (const command of buildRedisCommands(key, row, redisType)) {
         transaction.addCommand(command);
       }
@@ -926,7 +1405,13 @@ export async function insertRowsBatch(
 ): Promise<number> {
   if (!rows.length) throw new Error("There are no generated rows to insert.");
   if (rows.length > 10_000) throw new Error("An insert batch is limited to 10,000 rows.");
-  const normalized = normalizeRows(rows, columns);
+  const markerColumnName = connection.provider === "mysql"
+    ? columns.find((column) => column.name.toLowerCase() === "ismutit")?.name ?? "isMutit"
+    : "isMutit";
+  const markedRows = connection.provider === "postgres" || connection.provider === "mysql"
+    ? rows.map((row) => ({ ...row, [markerColumnName]: true }))
+    : rows;
+  const normalized = normalizeRows(markedRows, columns);
 
   if (connection.provider === "postgres") {
     await insertPostgres(connection, table, columns, normalized);
@@ -936,7 +1421,11 @@ export async function insertRowsBatch(
     if (!redisType) throw new Error("The generated Redis key type is missing.");
     await insertRedis(connection, table, normalized, redisType);
   } else {
-    await insertMongo(connection, table, normalized);
+    await insertMongo(
+      connection,
+      table,
+      normalized.map((row) => ({ ...row, isMutit: true })),
+    );
   }
   return normalized.length;
 }

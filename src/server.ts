@@ -2,7 +2,14 @@ import cors from "cors";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { randomUUID } from "node:crypto";
 import { fileURLToPath } from "node:url";
-import { analyzeTable, insertRowsBatch, isProvider, listTables } from "./database.ts";
+import {
+  analyzeTable,
+  insertRowsBatch,
+  isProvider,
+  listTables,
+  prepareMutitInsert,
+  revertMutitRecords,
+} from "./database.ts";
 import {
   createGenerationPlan,
   generateRowsBatch,
@@ -106,6 +113,7 @@ const llmModel = process.env.GEMINI_MODEL?.trim() || "gemini-3.8-flash";
 const generations = new Map<string, StoredGeneration>();
 const insertJobs = new Map<string, InsertJob>();
 let validatingInsertJobs = 0;
+let revertInProgress = false;
 
 function getLlmConfig(apiKey: unknown): LlmConfig {
   if (typeof apiKey !== "string" || !apiKey.trim()) {
@@ -151,13 +159,18 @@ async function runInsertJob(
   connection: ConnectionConfig,
 ): Promise<void> {
   try {
+    const columns = await prepareMutitInsert(
+      connection,
+      generation.analysis.table,
+      generation.analysis.columns,
+    );
     for (let offset = 0; offset < generation.count; offset += insertBatchSize) {
       const count = Math.min(insertBatchSize, generation.count - offset);
       const rows = generateRowsBatch(generation, offset, count);
       job.inserted += await insertRowsBatch(
         connection,
         generation.analysis.table,
-        generation.analysis.columns,
+        columns,
         rows,
         generation.analysis.redisType,
       );
@@ -207,8 +220,40 @@ app.post(
 );
 
 app.post(
+  "/api/revert",
+  asyncRoute(async (request, response) => {
+    if (request.body?.confirmed !== true) {
+      throw new RequestError("Confirm the Mutit rollback before continuing.");
+    }
+    if (revertInProgress) {
+      throw new RequestError("A Mutit rollback is already running. Try again shortly.", 409);
+    }
+    const runningJobs = [...insertJobs.values()].some((job) => job.status === "running");
+    if (runningJobs || validatingInsertJobs > 0) {
+      throw new RequestError("Wait for active insert jobs to finish before reverting Mutit data.", 409);
+    }
+
+    const connection = parseConnection(request.body?.connection);
+    const table = parseTable(request.body?.table);
+    revertInProgress = true;
+    try {
+      const tables = await listTables(connection);
+      if (!tables.some((available) => sameTable(available, table))) {
+        throw new RequestError("The selected target is no longer available.", 409);
+      }
+      response.json(await revertMutitRecords(connection, table));
+    } finally {
+      revertInProgress = false;
+    }
+  }),
+);
+
+app.post(
   "/api/generate",
   asyncRoute(async (request, response) => {
+    if (revertInProgress) {
+      throw new RequestError("A Mutit rollback is running. Try generating again when it finishes.", 409);
+    }
     const connection = parseConnection(request.body?.connection);
     const table = parseTable(request.body?.table);
     const prompt = request.body?.prompt;
@@ -255,6 +300,9 @@ app.post(
 app.post(
   "/api/insert",
   asyncRoute(async (request, response) => {
+    if (revertInProgress) {
+      throw new RequestError("A Mutit rollback is running. Try inserting again when it finishes.", 409);
+    }
     const connection = parseConnection(request.body?.connection);
     const table = parseTable(request.body?.table);
     const generationId = request.body?.generationId;

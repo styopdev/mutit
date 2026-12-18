@@ -35,5 +35,6 @@ export interface TableAnalysis {
   columns: ColumnInfo[];
   indexes: IndexInfo[];
   samples: Record<string, unknown>[];
+  hasMutitData: boolean;
   redisType?: RedisKeyType;
 }
