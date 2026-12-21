@@ -2,14 +2,13 @@
 # mutit
 
 Prompt-driven mock data generation for PostgreSQL, MySQL, MongoDB, and Redis.
-
-<img width="374" alt="mutit" src="https://github.com/user-attachments/assets/236dbe82-25da-4440-a17e-5fc802195af4" />
+<img width="500" alt="9aab4d02-f006-45da-a4d6-6df94085b44f" src="https://github.com/user-attachments/assets/7197e2c8-8a9a-4877-903f-70ff0ec2e5ce" />
 
 Connect to a database, select a table or collection, or enter a Redis key prefix, and describe the data you need. mutit inspects the schema and sample records, generates mock rows, and lets you preview them before inserting.
 
 ## Run locally
 
-<img width="500" alt="9aab4d02-f006-45da-a4d6-6df94085b44f" src="https://github.com/user-attachments/assets/7197e2c8-8a9a-4877-903f-70ff0ec2e5ce" />
+
 
 Requirements: Node.js 22.18 or newer.
 
